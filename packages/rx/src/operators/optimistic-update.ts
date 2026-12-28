@@ -198,35 +198,29 @@ export async function optimisticKeyedUpdate<
 ): Promise<OptimisticUpdateResult<KeyedResourceEntryValue<TData, K>>> {
   type TKey = KeyedResourceEntryKey<TData, K>;
   type TValue = KeyedResourceEntryValue<TData, K>;
+  type KeyedRecord = Partial<Record<TKey, ResourceState<TValue>>>;
 
   const normalizeError = options.errorNormalizer ?? defaultErrorNormalizer;
   const recordError = options.recordErrorOnRollback ?? true;
 
   const currentSlot = store.get(key)();
-  const currentKeyed = currentSlot.data as
-    | KeyedResourceData<TKey, TValue>
-    | undefined;
+  const currentKeyed = currentSlot.data as KeyedRecord | undefined;
 
-  const hadPreviousEntity = Boolean(
-    currentKeyed && resourceKey in currentKeyed.entities
+  const hadPreviousEntry = Boolean(
+    currentKeyed && currentKeyed[resourceKey] !== undefined
   );
-  const previousEntity = hadPreviousEntity
-    ? cloneValue(currentKeyed!.entities[resourceKey])
-    : undefined;
-  const previousStatus = currentKeyed?.status[resourceKey];
-  const previousErrors = currentKeyed?.errors[resourceKey]
-    ? cloneValue(currentKeyed.errors[resourceKey])
+  const previousEntry = hadPreviousEntry
+    ? cloneValue(currentKeyed![resourceKey]!)
     : undefined;
 
-  const previousResourceState: ResourceState<TValue> = {
-    data: previousEntity,
-    isLoading: currentKeyed?.isLoading[resourceKey] ?? false,
-    isRefreshing: currentKeyed?.isRefreshing?.[resourceKey],
-    status: previousStatus,
-    errors: previousErrors,
+  const previousResourceState: ResourceState<TValue> = previousEntry ?? {
+    data: undefined,
+    isLoading: false,
+    status: undefined,
+    errors: undefined,
   };
 
-  const optimisticEntity = options.optimistic(previousEntity);
+  const optimisticEntity = options.optimistic(previousResourceState.data);
   store.updateKeyedOne(key, resourceKey, optimisticEntity);
 
   try {
@@ -247,68 +241,41 @@ export async function optimisticKeyedUpdate<
   } catch (error: unknown) {
     const latestSlot = store.get(key)();
     const latestKeyed =
-      (latestSlot.data as KeyedResourceData<TKey, TValue> | undefined) ??
-      createKeyedResourceData<TKey, TValue>();
+      (latestSlot.data as KeyedRecord | undefined) ??
+      (createKeyedResourceData<TKey, TValue>() as KeyedRecord);
 
-    const nextEntities = { ...latestKeyed.entities };
-    if (hadPreviousEntity) {
-      nextEntities[resourceKey] = previousEntity;
-    } else {
-      delete nextEntities[resourceKey];
-    }
-
-    const nextIsLoading = {
-      ...latestKeyed.isLoading,
-      [resourceKey]: false,
-    } as Partial<Record<TKey, boolean>>;
-
-    let nextIsRefreshing = latestKeyed.isRefreshing;
-    if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
-      nextIsRefreshing = {
-        ...nextIsRefreshing,
-        [resourceKey]: false,
-      };
-    }
-
-    const nextStatus = { ...latestKeyed.status };
-    const nextErrors = { ...latestKeyed.errors };
+    const nextKeyed: KeyedRecord = { ...latestKeyed };
 
     if (recordError) {
-      nextStatus[resourceKey] = "Error";
-      nextErrors[resourceKey] = normalizeError(error);
+      nextKeyed[resourceKey] = {
+        data: previousResourceState.data,
+        isLoading: false,
+        ...(previousResourceState.isRefreshing !== undefined
+          ? { isRefreshing: false }
+          : {}),
+        status: "Error",
+        errors: normalizeError(error),
+      };
+    } else if (hadPreviousEntry && previousEntry) {
+      nextKeyed[resourceKey] = {
+        ...previousEntry,
+        isLoading: false,
+        ...(previousEntry.isRefreshing !== undefined
+          ? { isRefreshing: false }
+          : {}),
+      };
     } else {
-      if (previousStatus !== undefined) {
-        nextStatus[resourceKey] = previousStatus;
-      } else {
-        delete nextStatus[resourceKey];
-      }
-      if (previousErrors !== undefined) {
-        nextErrors[resourceKey] = previousErrors;
-      } else {
-        delete nextErrors[resourceKey];
-      }
+      delete nextKeyed[resourceKey];
     }
 
-    const nextKeyed: KeyedResourceData<TKey, TValue> = {
-      ...latestKeyed,
-      entities: nextEntities,
-      isLoading: nextIsLoading,
-      ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
-      status: nextStatus,
-      errors: nextErrors,
-    };
-
     const patch: Partial<ResourceState<unknown>> = {
-      data: nextKeyed,
-      isLoading: isAnyKeyLoading(nextIsLoading),
+      data: nextKeyed as KeyedResourceData<TKey, TValue>,
+      isLoading: isAnyKeyLoading(nextKeyed),
       status: undefined,
       errors: undefined,
     };
-    if (
-      nextIsRefreshing !== undefined ||
-      latestSlot.isRefreshing !== undefined
-    ) {
-      patch.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
+    if (latestSlot.isRefreshing !== undefined) {
+      patch.isRefreshing = isAnyKeyRefreshing(nextKeyed);
     }
 
     store.update(

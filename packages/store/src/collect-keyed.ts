@@ -3,8 +3,27 @@ import type {
   KeyedResourceKey,
   KeyedResourceData,
 } from "@flurryx/core";
-import { createKeyedResourceData, isAnyKeyLoading } from "@flurryx/core";
+import {
+  createKeyedResourceData,
+  isAnyKeyLoading,
+  isAnyKeyRefreshing,
+} from "@flurryx/core";
 import type { IStore, StoreDataShape, StoreKey } from "./types";
+
+interface CacheInvalidationTarget<TData extends StoreDataShape<TData>> {
+  invalidateCacheFor(key: StoreKey<TData>): void;
+  invalidateCacheFor(key: StoreKey<TData>, resourceKey: KeyedResourceKey): void;
+}
+
+type KeyedResourceRecord<TEntity> = Partial<
+  Record<KeyedResourceKey, ResourceState<TEntity>>
+>;
+
+function toKeyedResourceRecord<TEntity>(
+  data: KeyedResourceData<KeyedResourceKey, TEntity>
+): KeyedResourceRecord<TEntity> {
+  return data as unknown as KeyedResourceRecord<TEntity>;
+}
 
 /**
  * Options for {@link collectKeyed}.
@@ -83,93 +102,96 @@ export function collectKeyed<
       return;
     }
 
+    const keyedRecord = toKeyedResourceRecord(currentKeyed);
+
     if (resourceState.status === "Success" && currentId !== undefined) {
-      const newEntities = {
-        ...currentKeyed.entities,
-        [currentId]: resourceState.data,
-      };
-      const newIsLoading = { ...currentKeyed.isLoading, [currentId]: false };
-      const newStatus = {
-        ...currentKeyed.status,
-        [currentId]: resourceState.status,
-      };
-      const newErrors = { ...currentKeyed.errors };
-      delete newErrors[currentId];
-
-      const updatedKeyed: KeyedResourceData<KeyedResourceKey, TEntity> = {
-        entities: newEntities,
-        isLoading: newIsLoading,
-        status: newStatus,
-        errors: newErrors,
+      const prevEntry = keyedRecord[currentId];
+      const updatedKeyed: KeyedResourceRecord<TEntity> = {
+        ...keyedRecord,
+        [currentId]: {
+          data: resourceState.data,
+          isLoading: false,
+          ...(prevEntry?.isRefreshing !== undefined ||
+          resourceState.isRefreshing !== undefined
+            ? { isRefreshing: resourceState.isRefreshing ?? false }
+            : {}),
+          status: resourceState.status,
+          errors: undefined,
+        },
       };
 
-      target.update(resolvedTargetKey, {
-        data: updatedKeyed,
-        isLoading: isAnyKeyLoading(newIsLoading),
+      const patch: Partial<ResourceState<unknown>> = {
+        data: updatedKeyed as unknown as KeyedResourceData<
+          KeyedResourceKey,
+          TEntity
+        >,
+        isLoading: isAnyKeyLoading(updatedKeyed),
         status: "Success",
-      } as Partial<TTarget[StoreKey<TTarget>]>);
+      };
+      if (
+        (currentTarget as ResourceState<unknown>).isRefreshing !== undefined ||
+        resourceState.isRefreshing !== undefined
+      ) {
+        patch.isRefreshing = isAnyKeyRefreshing(updatedKeyed);
+      }
+
+      target.update(resolvedTargetKey, patch as Partial<TTarget[StoreKey<TTarget>]>);
 
       previousId = currentId;
     } else if (resourceState.status === "Error" && currentId !== undefined) {
-      const newIsLoading = { ...currentKeyed.isLoading, [currentId]: false };
-      const newStatus = {
-        ...currentKeyed.status,
-        [currentId]: resourceState.status,
-      };
-      const newErrors = {
-        ...currentKeyed.errors,
-        [currentId]: resourceState.errors,
-      };
-
-      const updatedKeyed: KeyedResourceData<KeyedResourceKey, TEntity> = {
-        entities: { ...currentKeyed.entities },
-        isLoading: newIsLoading,
-        status: newStatus,
-        errors: newErrors,
+      const updatedKeyed: KeyedResourceRecord<TEntity> = {
+        ...keyedRecord,
+        [currentId]: {
+          ...keyedRecord[currentId],
+          isLoading: false,
+          ...(keyedRecord[currentId]?.isRefreshing !== undefined
+            ? { isRefreshing: false }
+            : {}),
+          status: resourceState.status,
+          errors: resourceState.errors,
+        },
       };
 
       target.update(resolvedTargetKey, {
-        data: updatedKeyed,
-        isLoading: isAnyKeyLoading(newIsLoading),
+        data: updatedKeyed as unknown as KeyedResourceData<
+          KeyedResourceKey,
+          TEntity
+        >,
+        isLoading: isAnyKeyLoading(updatedKeyed),
       } as Partial<TTarget[StoreKey<TTarget>]>);
 
       previousId = currentId;
     } else if (resourceState.data === undefined && previousId !== undefined) {
       // Source cleared — remove previous entity from cache
-      const { [previousId]: _removed, ...remainingEntities } =
-        currentKeyed.entities;
-      const { [previousId]: _removedLoading, ...remainingLoading } =
-        currentKeyed.isLoading;
-      const { [previousId]: _removedStatus, ...remainingStatus } =
-        currentKeyed.status;
-      const { [previousId]: _removedErrors, ...remainingErrors } =
-        currentKeyed.errors;
-
-      const updatedKeyed: KeyedResourceData<KeyedResourceKey, TEntity> = {
-        entities: remainingEntities,
-        isLoading: remainingLoading,
-        status: remainingStatus,
-        errors: remainingErrors,
-      };
+      const updatedKeyed = { ...keyedRecord };
+      delete updatedKeyed[previousId];
 
       target.update(resolvedTargetKey, {
-        data: updatedKeyed,
-        isLoading: isAnyKeyLoading(remainingLoading),
+        data: updatedKeyed as unknown as KeyedResourceData<
+          KeyedResourceKey,
+          TEntity
+        >,
+        isLoading: isAnyKeyLoading(updatedKeyed),
       } as Partial<TTarget[StoreKey<TTarget>]>);
 
       previousId = undefined;
     } else if (resourceState.isLoading && currentId !== undefined) {
-      const newIsLoading = { ...currentKeyed.isLoading, [currentId]: true };
-
-      const updatedKeyed: KeyedResourceData<KeyedResourceKey, TEntity> = {
-        entities: { ...currentKeyed.entities },
-        isLoading: newIsLoading,
-        status: { ...currentKeyed.status },
-        errors: { ...currentKeyed.errors },
+      const updatedKeyed: KeyedResourceRecord<TEntity> = {
+        ...keyedRecord,
+        [currentId]: {
+          ...keyedRecord[currentId],
+          data: resourceState.data,
+          isLoading: true,
+          status: undefined,
+          errors: undefined,
+        },
       };
 
       target.update(resolvedTargetKey, {
-        data: updatedKeyed,
+        data: updatedKeyed as unknown as KeyedResourceData<
+          KeyedResourceKey,
+          TEntity
+        >,
         isLoading: true,
       } as Partial<TTarget[StoreKey<TTarget>]>);
 
@@ -178,10 +200,26 @@ export function collectKeyed<
   };
 
   if (resolvedOptions?.syncInitial) {
-    processState(source.get(sourceKey)());
+    processState(source.get(sourceKey)() as TSource[StoreKey<TSource>]);
   }
 
-  const cleanup = source.onUpdate(sourceKey, processState);
+  const updateCleanup = source.onUpdate(sourceKey, processState);
+
+  const invalidateCleanup = source.onCacheInvalidate(sourceKey, (event) => {
+    const invalidationTarget =
+      target as unknown as CacheInvalidationTarget<TTarget>;
+    if (event.resourceKey === undefined) {
+      invalidationTarget.invalidateCacheFor(resolvedTargetKey);
+      return;
+    }
+
+    invalidationTarget.invalidateCacheFor(resolvedTargetKey, event.resourceKey);
+  });
+
+  const cleanup = () => {
+    updateCleanup();
+    invalidateCleanup();
+  };
 
   if (resolvedOptions?.destroyRef) {
     resolvedOptions.destroyRef.onDestroy(cleanup);

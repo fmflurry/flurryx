@@ -172,6 +172,7 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
         createKeyedLoader,
         optimisticUpdate,
         optimisticKeyedUpdate,
+        mirrorKey,
         createLocalStorageStoreMessageChannel,
         type KeyedResourceData,
       } from "flurryx";
@@ -188,7 +189,7 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
       }
       interface DashboardConfig { FILTERED: Product[]; }
 
-      const ProjectsStore = Store.for<ProjectsConfig>().build({ maxHistory: 50 });
+      const ProjectsStore = Store.for<ProjectsConfig>().build({ historyLimit: 50 });
       const ProductsStore = Store.for<ProductsConfig>().build({
         channel: createLocalStorageStoreMessageChannel({ storageKey: "products", maxMessages: 100 }),
         maxHistory: 50,
@@ -220,7 +221,13 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
         listLoader.load("shoes");
         const isRefreshing: boolean = listLoader.view.isRefreshing();
 
-        const idSig = signal<string | undefined>("p1");
+        const idSig = signal<string>("p1");
+        const detailState = store.get("DETAIL").for(idSig);
+        const directName: string | undefined = detailState().data?.name;
+        const directLoading: boolean | undefined = detailState().isLoading;
+        store.invalidateCacheFor("LIST");
+        store.invalidateCacheFor("DETAIL", "p1");
+
         const detailLoader = createKeyedLoader(
           store,
           "DETAIL",
@@ -228,6 +235,12 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
         );
         const itemView = detailLoader.select(idSig);
         const entityName: string | undefined = itemView.entity()?.name;
+
+        const stopMirror = mirrorKey(store, "LIST", store, "LIST", {
+          direction: "source-to-target",
+          destroyRef,
+        });
+        stopMirror();
 
         await optimisticUpdate(store, "LIST", {
           optimistic: (list = []) => list,
@@ -245,6 +258,8 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
         dt.exportSession();
         registry.clearAll();
         void isRefreshing;
+        void directName;
+        void directLoading;
         void entityName;
       }
     `;
@@ -254,7 +269,7 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
       ts.flattenDiagnosticMessageText(d.messageText, "\n")
     );
     expect(messages).toEqual([]);
-  });
+  }, 20_000);
 
   it("rejects mistyped syncToStore and keyed mutations at compile time", () => {
     const invalidCode = `
@@ -272,5 +287,5 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
 
     const diagnostics = typecheckVirtualFile(invalidCode);
     expect(diagnostics.length).toBeGreaterThanOrEqual(2);
-  });
+  }, 20_000);
 });

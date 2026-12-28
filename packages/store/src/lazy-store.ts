@@ -1,17 +1,25 @@
-import { signal, type Signal, WritableSignal } from "@angular/core";
-import { type ResourceState } from "@flurryx/core";
+import { signal, type Signal, untracked, WritableSignal } from "@angular/core";
+import { type ResourceState, type KeyedResourceKey } from "@flurryx/core";
 import type {
   IStore,
   KeyedResourceEntryKey,
   KeyedResourceEntryValue,
   KeyedStoreKey,
+  StoreCacheInvalidateEvent,
   StoreDataShape,
   StoreKey,
   StoreOptions,
   StoreResourceValue,
+  StoreSignal,
   StoreUpdateOptions,
 } from "./types";
-import { selectKeyed, selectResource, type KeyedEntityView, type ResourceView } from "./selectors";
+import { createStoreSignalView } from "./store-signal";
+import {
+  selectKeyed,
+  selectResource,
+  type KeyedEntityView,
+  type ResourceView,
+} from "./selectors";
 import { cloneValue } from "./store-clone";
 import {
   createStoreHistory,
@@ -40,6 +48,11 @@ type UpdateCallback = (
   previousState: ResourceState<unknown>
 ) => void;
 
+type CacheInvalidateCallback = (event: {
+  key: string;
+  resourceKey?: KeyedResourceKey;
+}) => void;
+
 /**
  * Lazy store that creates signals on first access.
  * Used by the `Store.for<Config>().build()` API where keys are
@@ -52,7 +65,12 @@ export class LazyStore<TData extends StoreDataShape<TData>>
     string,
     WritableSignal<ResourceState<unknown>>
   >();
+  private readonly signalViews = new Map<string, Signal<unknown>>();
   private readonly hooks = new Map<string, UpdateCallback[]>();
+  private readonly cacheInvalidateHooks = new Map<
+    string,
+    CacheInvalidateCallback[]
+  >();
   private readonly historyDriver: StoreHistoryDriver<TData>;
 
   /** @inheritDoc */
@@ -60,8 +78,10 @@ export class LazyStore<TData extends StoreDataShape<TData>>
     this.historyDriver.restoreStoreAt(index);
 
   /** @inheritDoc */
-  readonly restoreResource = <K extends StoreKey<TData>>(key: K, index?: number): void =>
-    this.historyDriver.restoreResource(key, index);
+  readonly restoreResource = <K extends StoreKey<TData>>(
+    key: K,
+    index?: number
+  ): void => this.historyDriver.restoreResource(key, index);
 
   /** @inheritDoc */
   readonly undo = (): boolean => this.historyDriver.undo();
@@ -99,7 +119,8 @@ export class LazyStore<TData extends StoreDataShape<TData>>
   readonly replayDeadLetterCommand = (
     id: number,
     resolver: Parameters<StoreHistoryDriver<TData>["replayDeadLetterCommand"]>[1]
-  ): Promise<boolean> => this.historyDriver.replayDeadLetterCommand(id, resolver);
+  ): Promise<boolean> =>
+    this.historyDriver.replayDeadLetterCommand(id, resolver);
 
   /** @inheritDoc */
   readonly getCurrentIndex = () => this.historyDriver.getCurrentIndex();
@@ -167,11 +188,12 @@ export class LazyStore<TData extends StoreDataShape<TData>>
     this.historyDriver = createStoreHistory<TData>({
       captureSnapshot: () => consumer.createSnapshot(),
       applySnapshot: (snapshot) => consumer.applySnapshot(snapshot),
-      applyKeyUpdate: (key, snapshotState) => consumer.applyKeyUpdate(key, snapshotState),
+      applyKeyUpdate: (key, snapshotState) =>
+        consumer.applyKeyUpdate(key, snapshotState),
       getAllKeys: () => this.signals.keys() as Iterable<StoreKey<TData>>,
       applyMessage: (message) => consumer.applyMessage(message),
       channel: options?.channel,
-      maxHistory: options?.maxHistory,
+      maxHistory: options?.maxHistory ?? options?.historyLimit,
       hydrate: options?.hydrate,
     });
 
@@ -193,14 +215,27 @@ export class LazyStore<TData extends StoreDataShape<TData>>
     if (!sig) {
       sig = signal<ResourceState<unknown>>(createDefaultState());
       this.signals.set(key, sig);
-      this.keysSignal.update((prev) => [...prev, key]);
+      // The lazy key-registry bookkeeping is a side-effect of materialising
+      // the slot, not of the caller's read. If `get()` is invoked inside a
+      // `computed`/`effect`, letting the write escape that reactive context
+      // triggers Angular's NG0600 guard. Wrap it in `untracked` so the
+      // caller's reactive context stays clean.
+      untracked(() => this.keysSignal.update((prev) => [...prev, key]));
     }
     return sig as WritableSignal<TData[K]>;
   }
 
   /** @inheritDoc */
-  get<K extends StoreKey<TData>>(key: K): Signal<TData[K]> {
-    return this.getOrCreate(key);
+  get<K extends StoreKey<TData>>(key: K): StoreSignal<TData, K> {
+    const keyString = key.toString();
+    const cachedView = this.signalViews.get(keyString);
+    if (cachedView) {
+      return cachedView as StoreSignal<TData, K>;
+    }
+
+    const signalView = createStoreSignalView<TData, K>(this.getOrCreate(key));
+    this.signalViews.set(keyString, signalView as Signal<unknown>);
+    return signalView;
   }
 
   /** @inheritDoc */
@@ -302,6 +337,22 @@ export class LazyStore<TData extends StoreDataShape<TData>>
   }
 
   /** @inheritDoc */
+  invalidateCacheFor<K extends StoreKey<TData>>(key: K): void;
+
+  /** @inheritDoc */
+  invalidateCacheFor<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey: KeyedResourceKey
+  ): void;
+
+  invalidateCacheFor<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey?: KeyedResourceKey
+  ): void {
+    this.notifyCacheInvalidateHooks(key, resourceKey);
+  }
+
+  /** @inheritDoc */
   onUpdate<K extends StoreKey<TData>>(
     key: K,
     callback: (state: TData[K], previousState: TData[K]) => void
@@ -314,6 +365,29 @@ export class LazyStore<TData extends StoreDataShape<TData>>
 
     return () => {
       const keyHooks = this.hooks.get(key);
+      if (!keyHooks) {
+        return;
+      }
+      const index = keyHooks.indexOf(typedCallback);
+      if (index > -1) {
+        keyHooks.splice(index, 1);
+      }
+    };
+  }
+
+  /** @inheritDoc */
+  onCacheInvalidate<K extends StoreKey<TData>>(
+    key: K,
+    callback: (event: StoreCacheInvalidateEvent<TData, K>) => void
+  ): () => void {
+    if (!this.cacheInvalidateHooks.has(key)) {
+      this.cacheInvalidateHooks.set(key, []);
+    }
+    const typedCallback = callback as CacheInvalidateCallback;
+    this.cacheInvalidateHooks.get(key)!.push(typedCallback);
+
+    return () => {
+      const keyHooks = this.cacheInvalidateHooks.get(key);
       if (!keyHooks) {
         return;
       }
@@ -355,6 +429,42 @@ export class LazyStore<TData extends StoreDataShape<TData>>
         throw new AggregateError(
           errors,
           `${errors.length} onUpdate hooks threw for key "${String(key)}"`
+        );
+      });
+    }
+  }
+
+  private notifyCacheInvalidateHooks<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey?: KeyedResourceKey
+  ): void {
+    const keyHooks = this.cacheInvalidateHooks.get(key);
+    if (!keyHooks) {
+      return;
+    }
+
+    const event = {
+      key: String(key),
+      resourceKey,
+    };
+    const errors: unknown[] = [];
+
+    keyHooks.forEach((hook) => {
+      try {
+        hook(event);
+      } catch (error: unknown) {
+        errors.push(error);
+      }
+    });
+
+    if (errors.length > 0) {
+      queueMicrotask(() => {
+        if (errors.length === 1) {
+          throw errors[0];
+        }
+        throw new AggregateError(
+          errors,
+          `${errors.length} onCacheInvalidate hooks threw for key "${String(key)}"`
         );
       });
     }

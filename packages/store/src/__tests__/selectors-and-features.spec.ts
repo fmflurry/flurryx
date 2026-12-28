@@ -336,7 +336,7 @@ describe("syncInitial & multi-source deriveFrom", () => {
       extractId: (item: { id: string; name: string } | undefined) => item?.id,
       syncInitial: true,
     });
-    expect(collected.get("CACHE")().data?.entities["a"]).toEqual({
+    expect(collected.get("CACHE").for("a")().data).toEqual({
       id: "a",
       name: "Alpha",
     });

@@ -67,6 +67,11 @@ export type {
   KeyedStoreKey,
   KeyedResourceEntryKey,
   KeyedResourceEntryValue,
+  ValueOrSignal,
+  KeyedResourceState,
+  KeyedStoreSignal,
+  StoreSignal,
+  StoreCacheInvalidateEvent,
   StoreDeadLetterEntry,
   StoreHistory,
   StoreHistoryEntry,
@@ -94,6 +99,7 @@ export type {
   ClearKeyedOneStoreMessage,
   StartKeyedLoadingStoreMessage,
   StartKeyedRefreshingStoreMessage,
+  EnsureKeyedSlotStoreMessage,
 } from "@flurryx/store";
 
 // @flurryx/rx

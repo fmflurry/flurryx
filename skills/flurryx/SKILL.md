@@ -26,8 +26,9 @@ Before writing code, verify these anchors exist in the active branch:
 | Anchor            | What to look for                                                              |
 | ----------------- | ----------------------------------------------------------------------------- |
 | Store builder     | `Store.for<Config>().build(...)`, `provideStore(...)`, `.deriveFrom(...)`     |
-| Resource wrappers | `ResourceState<T>` (with `isRefreshing`) and `KeyedResourceData<TKey, TValue>`|
-| Selectors         | `store.select(key)`, `store.selectKeyed(key, idOrSignal)`                     |
+| Resource wrappers | `ResourceState<T>` (with `isRefreshing`) and `KeyedResourceData<TKey, TValue>` (`Partial<Record<TKey, ResourceState<TValue>>>`) |
+| Keyed & slot views| `store.get('KEY').for(idOrSignal)`, `store.select(key)`, `store.selectKeyed(key, idOrSignal)` |
+| Cache invalidation| `store.invalidateCacheFor(key, id?)`, `store.onCacheInvalidate(key, cb)`      |
 | Functional loaders| `createLoader(...)` and `createKeyedLoader(...)`                              |
 | Optimistic API    | `optimisticUpdate(...)` and `optimisticKeyedUpdate(...)`                      |
 | Rx operators      | `syncToStore` and `syncToKeyedStore`                                          |
@@ -205,13 +206,16 @@ export class ProductListComponent {
 }
 ```
 
-For keyed entities, pass a static ID or a reactive `input()` signal directly:
+For keyed entities, use either `detailLoader.select(idOrSignal)` / `store.selectKeyed(key, idOrSignal)` or the keyed signal accessor `store.get('DETAIL').for(idOrSignal)` (which returns `Signal<ResourceState<TValue>>` directly and is pure/NG0600-safe inside Angular `computed()`):
 
 ```typescript
 export class ProductDetailComponent {
   private readonly facade = inject(ProductFacade);
   readonly productId = input.required<string>();
+  // Option A: fine-grained view (entity(), isLoading(), isRefreshing(), errors())
   readonly product = this.facade.detailLoader.select(this.productId);
+  // Option B: direct per-key ResourceState signal via .for(idOrSignal)
+  readonly productState = this.facade.store.get("DETAIL").for(this.productId);
 }
 ```
 
@@ -277,11 +281,16 @@ loadProducts() {
 
 ### SSR Isolation & Cache Invalidation
 
-- Single slot: `store.clear("LIST")`
-- Single keyed entity: `store.clearKeyedOne("DETAIL", id)`
-- Single store: `store.clearAll()`
-- Browser global reset: `clearAllStores()`
+- Invalidate cache **without wiping visible store state** (works with `createLoader`, `createKeyedLoader`, and `@SkipIfCached`, and propagates through `mirrorKey` / `collectKeyed`):
+  - Whole slot: `store.invalidateCacheFor("LIST")`
+  - Single keyed entity: `store.invalidateCacheFor("DETAIL", id)`
+- Clear store state:
+  - Single slot: `store.clear("LIST")`
+  - Single keyed entity: `store.clearKeyedOne("DETAIL", id)`
+  - Single store: `store.clearAll()`
+  - Browser global reset: `clearAllStores()`
 - **SSR per-request reset (recommended in `@angular/ssr`)**: provide `provideStoreRegistry()` in application/route providers and call `inject(STORE_REGISTRY).clearAll()`
+- **Mirroring**: `mirrorKey` is **bidirectional by default** (`direction: 'bidirectional'`, with loop protection); pass `{ direction: 'source-to-target' }` for one-way mirroring.
 
 ### History, Replay & `@flurryx/devtools`
 
@@ -327,7 +336,8 @@ Or build a custom multi-store inspector with `createStoreDevtools`, `diffSnapsho
 | Define a scoped store          | `Store.for<Config>().build({ providedIn: null })` + `provideStore()` |
 | Hydrate from localStorage      | `.build({ channel, hydrate: true \| { version, migrate } })`         |
 | Fine-grained slot view         | `store.select('LIST')` / `selectResource(store, 'LIST')`             |
-| Fine-grained keyed view        | `store.selectKeyed('DETAIL', idOrSignal)`                            |
+| Fine-grained keyed view        | `store.selectKeyed('DETAIL', idOrSignal)` or `store.get('DETAIL').for(idOrSignal)` |
+| Invalidate cache (keep UI data)| `store.invalidateCacheFor('LIST')` / `store.invalidateCacheFor('DETAIL', id)` |
 | Async loader (SWR + switch)    | `createLoader(store, 'LIST', fetcher, { cache: { staleTime, ttl } })`|
 | Keyed loader (per-ID SWR)      | `createKeyedLoader(store, 'DETAIL', fetcher, { cache: ... })`        |
 | Optimistic mutation + rollback | `optimisticUpdate(...)` / `optimisticKeyedUpdate(...)`               |

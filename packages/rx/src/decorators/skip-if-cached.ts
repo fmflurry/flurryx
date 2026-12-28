@@ -5,10 +5,26 @@ import {
   CACHE_NO_TIMEOUT,
   DEFAULT_CACHE_TTL_MS,
 } from "@flurryx/core";
-import type { ResourceState, StoreEnum, KeyedResourceKey } from "@flurryx/core";
+import type {
+  KeyedResourceData,
+  ResourceState,
+  StoreEnum,
+  KeyedResourceKey,
+} from "@flurryx/core";
 
 type StoreWithSignal<TKey extends StoreEnum> = {
   get: (key: TKey) => Signal<ResourceState<unknown>> | undefined;
+  onUpdate?: (
+    key: TKey,
+    callback: (
+      state: ResourceState<unknown>,
+      previousState: ResourceState<unknown>
+    ) => void
+  ) => () => void;
+  onCacheInvalidate?: (
+    key: TKey,
+    callback: (event: { key: TKey; resourceKey?: KeyedResourceKey }) => void
+  ) => () => void;
 };
 
 interface CacheEntry {
@@ -21,6 +37,18 @@ const cacheState = new WeakMap<
   object,
   Map<StoreEnum, Map<string, CacheEntry>>
 >();
+
+const keyedCacheIndex = new WeakMap<
+  object,
+  Map<StoreEnum, Map<string, Set<string>>>
+>();
+
+const cacheKeyOwners = new WeakMap<
+  object,
+  Map<StoreEnum, Map<string, string>>
+>();
+
+const storeSyncRegistry = new WeakMap<object, Set<StoreEnum>>();
 
 function getStoreKeyMap(
   store: object,
@@ -49,13 +77,97 @@ function getCacheEntry(
   return getStoreKeyMap(store, key).get(cacheKey);
 }
 
+function getKeyedCacheIndexMap(
+  store: object,
+  key: StoreEnum
+): Map<string, Set<string>> {
+  let storeMap = keyedCacheIndex.get(store);
+  if (!storeMap) {
+    storeMap = new Map();
+    keyedCacheIndex.set(store, storeMap);
+  }
+
+  let keyMap = storeMap.get(key);
+  if (!keyMap) {
+    keyMap = new Map();
+    storeMap.set(key, keyMap);
+  }
+
+  return keyMap;
+}
+
+function getCacheKeyOwnersMap(
+  store: object,
+  key: StoreEnum
+): Map<string, string> {
+  let storeMap = cacheKeyOwners.get(store);
+  if (!storeMap) {
+    storeMap = new Map();
+    cacheKeyOwners.set(store, storeMap);
+  }
+
+  let keyMap = storeMap.get(key);
+  if (!keyMap) {
+    keyMap = new Map();
+    storeMap.set(key, keyMap);
+  }
+
+  return keyMap;
+}
+
+function toResourceIndexKey(resourceKey: KeyedResourceKey): string {
+  return String(resourceKey);
+}
+
+function trackKeyedCacheEntry(
+  store: object,
+  key: StoreEnum,
+  resourceKey: KeyedResourceKey,
+  cacheKey: string
+): void {
+  const resourceIndexKey = toResourceIndexKey(resourceKey);
+  const keyedIndexMap = getKeyedCacheIndexMap(store, key);
+  const existingKeys = keyedIndexMap.get(resourceIndexKey) ?? new Set<string>();
+  existingKeys.add(cacheKey);
+  keyedIndexMap.set(resourceIndexKey, existingKeys);
+  getCacheKeyOwnersMap(store, key).set(cacheKey, resourceIndexKey);
+}
+
+function untrackKeyedCacheEntry(
+  store: object,
+  key: StoreEnum,
+  cacheKey: string
+): void {
+  const ownersMap = getCacheKeyOwnersMap(store, key);
+  const resourceIndexKey = ownersMap.get(cacheKey);
+  if (!resourceIndexKey) {
+    return;
+  }
+
+  ownersMap.delete(cacheKey);
+  const keyedIndexMap = getKeyedCacheIndexMap(store, key);
+  const existingKeys = keyedIndexMap.get(resourceIndexKey);
+  if (!existingKeys) {
+    return;
+  }
+
+  existingKeys.delete(cacheKey);
+  if (existingKeys.size === 0) {
+    keyedIndexMap.delete(resourceIndexKey);
+  }
+}
+
 function setCacheEntry(
   store: object,
   key: StoreEnum,
   cacheKey: string,
-  entry: CacheEntry
+  entry: CacheEntry,
+  resourceKey?: KeyedResourceKey
 ): void {
   getStoreKeyMap(store, key).set(cacheKey, entry);
+  if (resourceKey !== undefined) {
+    trackKeyedCacheEntry(store, key, resourceKey, cacheKey);
+  }
 }
 
 function clearCacheEntry(
@@ -64,6 +176,32 @@ function clearCacheEntry(
   cacheKey: string
 ): void {
   getStoreKeyMap(store, key).delete(cacheKey);
+  untrackKeyedCacheEntry(store, key, cacheKey);
+}
+
+function clearAllCacheEntries(store: object, key: StoreEnum): void {
+  cacheState.get(store)?.delete(key);
+  keyedCacheIndex.get(store)?.delete(key);
+  cacheKeyOwners.get(store)?.delete(key);
+}
+
+function clearKeyedCacheEntries(
+  store: object,
+  key: StoreEnum,
+  resourceKey: KeyedResourceKey
+): void {
+  const resourceIndexKey = toResourceIndexKey(resourceKey);
+  const keyedIndexMap = getKeyedCacheIndexMap(store, key);
+  const cacheKeys = keyedIndexMap.get(resourceIndexKey);
+  if (!cacheKeys) {
+    return;
+  }
+
+  cacheKeys.forEach((cacheKey) => {
+    getStoreKeyMap(store, key).delete(cacheKey);
+    getCacheKeyOwnersMap(store, key).delete(cacheKey);
+  });
+  keyedIndexMap.delete(resourceIndexKey);
 }
 
 function stableSerializeValue(
@@ -166,6 +304,121 @@ function isExpired(
   return now - timestamp >= timeoutMs;
 }
 
+function getSeedCacheKeys(resourceKey: string): string[] {
+  const seedKeys = [JSON.stringify([resourceKey])];
+  const numericResourceKey = Number(resourceKey);
+
+  if (
+    Number.isFinite(numericResourceKey) &&
+    String(numericResourceKey) === resourceKey
+  ) {
+    seedKeys.push(JSON.stringify([numericResourceKey]));
+  }
+
+  return seedKeys;
+}
+
+type KeyedResourceRecord = Partial<
+  Record<KeyedResourceKey, ResourceState<unknown>>
+>;
+
+function toKeyedResourceRecord(
+  data: KeyedResourceData<KeyedResourceKey, unknown>
+): KeyedResourceRecord {
+  return data as unknown as KeyedResourceRecord;
+}
+
+function syncKeyedCacheFromState(
+  store: object,
+  storeKey: StoreEnum,
+  currentState: ResourceState<unknown>,
+  previousState?: ResourceState<unknown>
+): void {
+  const currentKeyed = isKeyedResourceData(currentState.data)
+    ? currentState.data
+    : undefined;
+  const previousKeyed =
+    previousState && isKeyedResourceData(previousState.data)
+      ? previousState.data
+      : undefined;
+
+  if (!currentKeyed && !previousKeyed) {
+    return;
+  }
+
+  const currentRecord = currentKeyed
+    ? toKeyedResourceRecord(currentKeyed)
+    : undefined;
+  const previousRecord = previousKeyed
+    ? toKeyedResourceRecord(previousKeyed)
+    : undefined;
+  const resourceKeys = new Set<string>([
+    ...Object.keys(previousRecord ?? {}),
+    ...Object.keys(currentRecord ?? {}),
+  ]);
+  const now = Date.now();
+
+  resourceKeys.forEach((resourceKey) => {
+    const nextEntry = currentRecord?.[resourceKey];
+
+    if (!nextEntry || nextEntry.status === "Error") {
+      clearKeyedCacheEntries(store, storeKey, resourceKey);
+      return;
+    }
+
+    const shouldSeed =
+      (nextEntry.status === "Success" && nextEntry.data !== undefined) ||
+      nextEntry.isLoading === true;
+
+    if (!shouldSeed) {
+      return;
+    }
+
+    getSeedCacheKeys(resourceKey).forEach((cacheKey) => {
+      setCacheEntry(
+        store,
+        storeKey,
+        cacheKey,
+        {
+          timestamp: now,
+          args: cacheKey,
+        },
+        resourceKey
+      );
+    });
+  });
+}
+
+function ensureStoreCacheSync<TKey extends StoreEnum>(
+  store: StoreWithSignal<TKey>,
+  storeKey: TKey,
+  currentState: ResourceState<unknown>
+): void {
+  const syncedKeys =
+    storeSyncRegistry.get(store as object) ?? new Set<StoreEnum>();
+  if (syncedKeys.has(storeKey)) {
+    return;
+  }
+
+  syncedKeys.add(storeKey);
+  storeSyncRegistry.set(store as object, syncedKeys);
+
+  store.onUpdate?.(storeKey, (state, previousState) => {
+    syncKeyedCacheFromState(store as object, storeKey, state, previousState);
+  });
+
+  store.onCacheInvalidate?.(storeKey, (event) => {
+    if (event.resourceKey === undefined) {
+      clearAllCacheEntries(store as object, storeKey);
+      return;
+    }
+
+    clearKeyedCacheEntries(store as object, storeKey, event.resourceKey);
+  });
+
+  syncKeyedCacheFromState(store as object, storeKey, currentState);
+}
+
 interface StoreContext {
   store: object;
   storeSignal: Signal<ResourceState<unknown>>;
@@ -198,9 +451,7 @@ function getStoreContext<TTarget, TKey extends StoreEnum>(
 interface CacheContext {
   isKeyedCall: boolean;
   resourceKey: KeyedResourceKey | undefined;
-  keyedData: ReturnType<typeof isKeyedResourceData> extends true
-    ? { entities: object; isLoading: object; status: object; errors: object }
-    : undefined;
+  keyedData: KeyedResourceData<KeyedResourceKey, unknown> | undefined;
   runtimeCacheKey: string;
   keyedCacheEntry: CacheEntry | undefined;
   nonKeyedCacheEntry: CacheEntry | undefined;
@@ -229,7 +480,7 @@ function getCacheContext(
   return {
     isKeyedCall,
     resourceKey,
-    keyedData: keyedData as CacheContext["keyedData"],
+    keyedData,
     runtimeCacheKey,
     keyedCacheEntry,
     nonKeyedCacheEntry,
@@ -246,11 +497,8 @@ function handleCacheErrors(
     clearCacheEntry(store, storeKey, "__single__");
   }
   if (context.keyedData && context.resourceKey !== undefined) {
-    const status = (
-      context.keyedData as {
-        status: Partial<Record<KeyedResourceKey, string>>;
-      }
-    ).status[context.resourceKey];
+    const keyedData = toKeyedResourceRecord(context.keyedData);
+    const status = keyedData[context.resourceKey]?.status;
     if (status === "Error") {
       clearCacheEntry(store, storeKey, context.runtimeCacheKey);
     }
@@ -283,15 +531,10 @@ function handleKeyedCache(
     return { hit: false };
   }
 
-  const typed = keyedData as {
-    status: Partial<Record<KeyedResourceKey, string>>;
-    entities: Partial<Record<KeyedResourceKey, unknown>>;
-    isLoading: Partial<Record<KeyedResourceKey, boolean>>;
-  };
-
-  const status = typed.status[resourceKey];
-  const entity = typed.entities[resourceKey];
-  const loading = typed.isLoading[resourceKey] === true;
+  const resourceState = toKeyedResourceRecord(keyedData)[resourceKey];
+  const status = resourceState?.status;
+  const entity = resourceState?.data;
+  const loading = resourceState?.isLoading === true;
 
   // On the very first fetch for a keyed slot, state.data may still be undefined
   // when the cache entry is written, so it lands under "__single__". Match that
@@ -308,7 +551,12 @@ function handleKeyedCache(
     }
   }
 
-  if (!expired && status === "Success" && entity !== undefined) {
+  const hasValidCacheEntry =
+    effectiveEntry !== undefined &&
+    effectiveEntry.args === runtimeCacheKey &&
+    !expired;
+
+  if (hasValidCacheEntry && status === "Success" && entity !== undefined) {
     if (returnObservable) {
       return { hit: true, value: of(entity) };
     }
@@ -316,10 +564,10 @@ function handleKeyedCache(
   }
 
   if (returnObservable) {
-    if (effectiveEntry?.inflight$) {
+    if (hasValidCacheEntry && effectiveEntry.inflight$) {
       return { hit: true, value: effectiveEntry.inflight$ };
     }
-  } else if (loading) {
+  } else if (hasValidCacheEntry && loading) {
     return { hit: true };
   }
 
@@ -378,15 +626,22 @@ function createCachedObservable(
   store: object,
   storeKey: StoreEnum,
   runtimeCacheKey: string,
-  argsString: string
+  argsString: string,
+  resourceKey?: KeyedResourceKey
 ): Observable<unknown> {
   return result.pipe(
     tap({
       next: () => {
-        setCacheEntry(store, storeKey, runtimeCacheKey, {
-          timestamp: Date.now(),
-          args: argsString,
-        });
+        setCacheEntry(
+          store,
+          storeKey,
+          runtimeCacheKey,
+          {
+            timestamp: Date.now(),
+            args: argsString,
+          },
+          resourceKey
+        );
       },
       error: () => {
         clearCacheEntry(store, storeKey, runtimeCacheKey);
@@ -396,7 +651,7 @@ function createCachedObservable(
       const entry = getCacheEntry(store, storeKey, runtimeCacheKey);
       if (entry?.inflight$) {
         const { inflight$: _inflight$, ...rest } = entry;
-        setCacheEntry(store, storeKey, runtimeCacheKey, rest);
+        setCacheEntry(store, storeKey, runtimeCacheKey, rest, resourceKey);
       }
     }),
     shareReplay({ bufferSize: 1, refCount: true })
@@ -409,13 +664,14 @@ function createCachedObservable(
  * **Cache hit** (method skipped) when:
  * - `status === 'Success'` or `isLoading === true`
  * - Timeout has not expired
- * - Method arguments match (compared via `JSON.stringify`)
+ * - Method arguments match (compared canonically)
  *
  * **Cache miss** (method executes) when:
  * - Initial state (no status, not loading)
  * - `status === 'Error'` (errors are never cached)
  * - Timeout expired
  * - Arguments changed
+ * - `store.invalidateCacheFor(storeKey, resourceKey?)` was called
  *
  * **Keyed resources**: When the first argument is a `string | number` and the store
  * data is a `KeyedResourceData`, cache entries are tracked per resource key automatically.
@@ -427,17 +683,6 @@ function createCachedObservable(
  *   @default false
  * @param timeoutMs - Cache TTL in milliseconds. Use `CACHE_NO_TIMEOUT` for infinite.
  *   @default DEFAULT_CACHE_TTL_MS (300 000 ms / 5 minutes)
- *
- * @example
- * ```ts
- * @SkipIfCached('LIST', (i: ProductFacade) => i.store)
- * @Loading('LIST', (i: ProductFacade) => i.store)
- * loadProducts() {
- *   this.http.get('/api/products')
- *     .pipe(syncToStore(this.store, 'LIST'))
- *     .subscribe();
- * }
- * ```
  */
 export function SkipIfCached<TKey extends StoreEnum>(
   storeKey: TKey,
@@ -476,6 +721,11 @@ export function SkipIfCached<TTarget, TKey extends StoreEnum>(
         return originalMethod.apply(this, args);
       }
       const { store, storeSignal, currentState } = storeContext;
+      ensureStoreCacheSync(
+        store as StoreWithSignal<TKey>,
+        storeKey,
+        currentState
+      );
 
       const argsString = serializeArgs(args);
       const now = Date.now();
@@ -521,17 +771,27 @@ export function SkipIfCached<TTarget, TKey extends StoreEnum>(
 
       // Re-evaluate cache key in case originalMethod synchronously initialized keyed data
       const postState = storeSignal();
-      const resolvedCacheKey =
-        isKeyedResourceData(postState?.data) &&
-        deriveResourceKey(args) !== undefined
-          ? argsString
-          : cacheContext.runtimeCacheKey;
+      const derivedKey = deriveResourceKey(args);
+      const isNowKeyed =
+        isKeyedResourceData(postState?.data) && derivedKey !== undefined;
+      const resolvedCacheKey = isNowKeyed
+        ? argsString
+        : cacheContext.runtimeCacheKey;
+      const resolvedResourceKey = isNowKeyed
+        ? derivedKey
+        : cacheContext.resourceKey;
 
       if (!returnObservable) {
-        setCacheEntry(store, storeKey, resolvedCacheKey, {
-          timestamp: now,
-          args: argsString,
-        });
+        setCacheEntry(
+          store,
+          storeKey,
+          resolvedCacheKey,
+          {
+            timestamp: now,
+            args: argsString,
+          },
+          resolvedResourceKey
+        );
         return result;
       }
 
@@ -540,14 +800,21 @@ export function SkipIfCached<TTarget, TKey extends StoreEnum>(
         store,
         storeKey,
         resolvedCacheKey,
-        argsString
+        argsString,
+        resolvedResourceKey
       );
 
-      setCacheEntry(store, storeKey, resolvedCacheKey, {
-        timestamp: now,
-        args: argsString,
-        inflight$,
-      });
+      setCacheEntry(
+        store,
+        storeKey,
+        resolvedCacheKey,
+        {
+          timestamp: now,
+          args: argsString,
+          inflight$,
+        },
+        resolvedResourceKey
+      );
 
       return inflight$;
     };

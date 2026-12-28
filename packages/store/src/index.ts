@@ -42,6 +42,11 @@ export type {
   KeyedStoreKey,
   KeyedResourceEntryKey,
   KeyedResourceEntryValue,
+  ValueOrSignal,
+  KeyedResourceState,
+  KeyedStoreSignal,
+  StoreSignal,
+  StoreCacheInvalidateEvent,
 } from "./types";
 export { cloneValue, createSnapshotRestorePatch } from "./store-clone";
 export type { StoreDeadLetterCommand, StoreDeadLetterMeta } from "./store-dead-letter";
@@ -76,6 +81,7 @@ export type {
   ClearKeyedOneStoreMessage,
   StartKeyedLoadingStoreMessage,
   StartKeyedRefreshingStoreMessage,
+  EnsureKeyedSlotStoreMessage,
 } from "./store-messages";
 export type {
   DeadLetterCommandResolverResult,

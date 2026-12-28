@@ -48,14 +48,20 @@ export const MyStore = Store.for(Enum)
 
 | Method | Description |
 |---|---|
-| `get(key)` | Returns the `Signal` for a slot |
-| `update(key, partial)` | Merges partial state (immutable spread) |
+| `get(key)` | Returns the read-only `Signal` for a slot (with `.for(idOrSignal)` on keyed slots) |
+| `select(key)` | Returns a fine-grained `ResourceView<T>` (`data`, `isLoading`, `isRefreshing`, `isSuccess`, `isError`, `status`, `errors`) |
+| `selectKeyed(key, idOrSignal)` | Returns a fine-grained `KeyedEntityView<V>` for a static ID or reactive signal/getter |
+| `invalidateCacheFor(key, id?)` | Emits cache invalidation without wiping visible store state (triggers `onCacheInvalidate`, `createLoader`, `@SkipIfCached`, `mirrorKey`, `collectKeyed`) |
+| `onCacheInvalidate(key, cb)` | Registers a cache invalidation listener. Returns an unsubscribe function |
+| `update(key, partial, opts?)` | Merges partial state (immutable spread); optional `{ deadLetter }` metadata |
 | `clear(key)` | Resets a slot to its initial empty state |
 | `clearAll()` | Resets every slot in one store |
-| `clearAllStores()` | Resets every tracked store instance |
+| `clearAllStores()` | Resets every tracked store instance (browser global) |
 | `startLoading(key)` | Sets `isLoading: true`, clears `status` and `errors` |
-| `stopLoading(key)` | Sets `isLoading: false`, clears `status` and `errors` |
-| `onUpdate(key, callback)` | Registers a listener fired after `update` or `clear`. Returns an unsubscribe function |
+| `stopLoading(key)` | Sets `isLoading: false` (and `isRefreshing: false` if set) without clearing `status` or `errors` |
+| `startRefreshing(key)` | Sets `isRefreshing: true` while keeping existing `data` intact (SWR) |
+| `onUpdate(key, callback)` | Registers a listener fired after state changes. Returns an unsubscribe function |
+| `history` / `messages` / `currentIndex` / `keys` | Reactive metadata `Signal`s for inspectors and DevTools |
 
 ### Keyed operations
 
@@ -65,7 +71,44 @@ For slots holding `KeyedResourceData<TKey, TValue>`:
 |---|---|
 | `updateKeyedOne(key, resourceKey, entity)` | Merges one entity into a keyed slot |
 | `clearKeyedOne(key, resourceKey)` | Removes one entity from a keyed slot |
-| `startKeyedLoading(key, resourceKey)` | Sets loading for a single resource key |
+| `startKeyedLoading(key, resourceKey)` | Sets `isLoading: true` for a single resource key |
+| `startKeyedRefreshing(key, resourceKey)` | Sets `isRefreshing: true` for a single resource key (SWR) |
+
+### Store Options, Scoping, Hydration & SSR
+
+```typescript
+import {
+  Store,
+  provideStore,
+  STORE_REGISTRY,
+  provideStoreRegistry,
+  createLocalStorageStoreMessageChannel,
+} from "@flurryx/store";
+
+// Component/route-scoped store
+export const CheckoutStore = Store.for<CheckoutConfig>().build({
+  providedIn: null,
+  maxHistory: 50,
+});
+
+// Persistent store with bounded history & automatic hydration/migration
+export const SettingsStore = Store.for<SettingsConfig>().build({
+  channel: createLocalStorageStoreMessageChannel({
+    storageKey: "app.settings",
+    maxMessages: 100,
+  }),
+  maxHistory: 50,
+  hydrate: {
+    version: 2,
+    migrate: (snapshot, persistedVersion) => snapshot,
+  },
+});
+
+// SSR per-request isolation (@angular/ssr)
+export const serverProviders = [provideStoreRegistry()];
+// Clear only the current SSR request's stores:
+inject(STORE_REGISTRY).clearAll();
+```
 
 ### Read-only signals
 
@@ -153,7 +196,26 @@ export class InvoiceFacade {
 
 ## Store Composition
 
-The store builder supports `.mirror()`, `.mirrorSelf()`, `.derive()`, `.deriveSelf()`, and `.mirrorKeyed()` for declarative synchronization.
+The store builder supports `.mirror()`, `.mirrorSelf()`, `.derive()`, `.deriveSelf()`, `.deriveFrom()`, and `.mirrorKeyed()` for declarative synchronization, plus standalone `mirrorKey`, `deriveKey`, `deriveFrom`, and `collectKeyed` (all supporting `syncInitial` and automatic `DestroyRef` wiring in Angular DI).
+
+Use `.deriveFrom()` to combine multiple slots across stores into one derived slot:
+
+```typescript
+export const DashboardStore = Store.for<DashboardConfig>()
+  .deriveFrom(
+    [
+      [ProjectsStore, "SELECTED_PROJECT"],
+      [TasksStore, "TASKS"],
+    ] as const,
+    "FILTERED_TASKS",
+    {
+      mapData: ([project, tasks]) =>
+        (tasks ?? []).filter((t) => !project || t.projectId === project.id),
+      syncInitial: true,
+    }
+  )
+  .build();
+```
 
 Use `.mirrorSelf(sourceKey, targetKey)` when two slots inside the same store should stay in sync:
 

@@ -1,4 +1,4 @@
-import { finalize, Observable, take, tap } from "rxjs";
+import { defer, finalize, Observable, take, tap } from "rxjs";
 import type {
   BaseStore,
   IStore,
@@ -13,9 +13,7 @@ import {
   isAnyKeyRefreshing,
   type KeyedResourceData,
   type KeyedResourceKey,
-  type ResourceErrors,
   type ResourceState,
-  type ResourceStatus,
 } from "@flurryx/core";
 import {
   defaultErrorNormalizer,
@@ -59,18 +57,30 @@ export interface SyncToKeyedStoreOptions<R, TValue> extends SyncToStoreOptions {
   errorNormalizer?: ErrorNormalizer;
 }
 
-function withoutKey<TKey extends KeyedResourceKey, TValue>(
-  record: Partial<Record<TKey, TValue>>,
-  key: TKey
-): Partial<Record<TKey, TValue>> {
-  if (!(key in record)) {
-    return record;
-  }
-  const next: Partial<Record<TKey, TValue>> = {
-    ...record,
+type KeyedResourceRecord = Partial<
+  Record<KeyedResourceKey, ResourceState<unknown>>
+>;
+
+function toKeyedResourceRecord(
+  data: KeyedResourceData<KeyedResourceKey, unknown>
+): KeyedResourceRecord {
+  return data as unknown as KeyedResourceRecord;
+}
+
+function getKeyedData(
+  syncStore: SyncToKeyedStoreRuntimeStore,
+  storeKey: PropertyKey
+): { state: ResourceState<unknown>; record: KeyedResourceRecord } {
+  const storeSignal = syncStore.get(storeKey);
+  const state = storeSignal();
+
+  return {
+    state,
+    record: toKeyedResourceRecord(
+      (state.data as KeyedResourceData<KeyedResourceKey, unknown> | undefined) ??
+        createKeyedResourceData<KeyedResourceKey, unknown>()
+    ),
   };
-  delete next[key];
-  return next;
 }
 
 /**
@@ -96,13 +106,6 @@ function withoutKey<TKey extends KeyedResourceKey, TValue>(
  * @param resourceKey - The entity identifier inside the keyed slot.
  * @param options - Optional response mapping, completion, finalization, and error normalization behavior.
  * @returns An RxJS operator function that syncs source emissions into the keyed store slot.
- *
- * @example
- * ```ts
- * this.api.getUser(id).pipe(
- *   syncToKeyedStore(this.store, "USERS", id)
- * )
- * ```
  */
 export function syncToKeyedStore<
   TEnum extends Record<string, string | number>,
@@ -139,26 +142,7 @@ export function syncToKeyedStore<
   }
 ): (source: Observable<R>) => Observable<R>;
 
-/**
- * Syncs an Observable result into a keyed `ResourceState` slot on a Flurryx store.
- *
- * Each emission is written under `resourceKey` inside the slot's keyed data map.
- * On success, that key is marked as `"Success"` and no longer loading. On error,
- * the key is marked as `"Error"` and receives normalized errors.
- *
- * Use `mapResponse` when the Observable emits an API envelope and only part of it
- * should be stored as the keyed entity value.
- *
- * By default, the operator completes after the first emission by applying `take(1)`.
- *
- * @template TData - Store data shape.
- * @template TStoreKey - Store key whose value is a keyed `ResourceState`.
- * @param store - The target Flurryx store instance.
- * @param storeKey - The keyed resource slot to update.
- * @param resourceKey - The entity identifier inside the keyed slot.
- * @param options - Optional response mapping, completion, finalization, and error normalization behavior.
- * @returns An RxJS operator function that syncs source emissions into the keyed store slot.
- */
+/** @inheritDoc */
 export function syncToKeyedStore<
   TData extends StoreDataShape<TData>,
   TStoreKey extends KeyedStoreKey<TData>
@@ -194,137 +178,126 @@ export function syncToKeyedStore(
   resourceKey: KeyedResourceKey,
   options: SyncToKeyedStoreOptions<never, unknown> = {}
 ) {
-  const { callbackAfterComplete, mapResponse } = options;
-  const completeOnFirstEmission = options.completeOnFirstEmission ?? true;
+  const {
+    completeOnFirstEmission = true,
+    callbackAfterComplete,
+    mapResponse,
+  } = options;
   const normalizeError = options.errorNormalizer ?? defaultErrorNormalizer;
   const syncStore = store as SyncToKeyedStoreRuntimeStore;
 
-  return <R>(source: Observable<R>): Observable<R> => {
-    let pipeline = source.pipe(
-      tap({
-        next: (response: R) => {
-          const value = mapResponse
-            ? (mapResponse as (input: R) => unknown)(response)
-            : response;
-
-          const storeSignal = syncStore.get(storeKey);
-          const state = storeSignal();
-          const data =
-            (state.data as
-              | KeyedResourceData<KeyedResourceKey, unknown>
-              | undefined) ??
-            createKeyedResourceData<KeyedResourceKey, unknown>();
-
-          const nextIsLoading = {
-            ...data.isLoading,
-            [resourceKey]: false,
-          } as Partial<Record<KeyedResourceKey, boolean>>;
-
-          let nextIsRefreshing = data.isRefreshing;
-          if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
-            nextIsRefreshing = {
-              ...nextIsRefreshing,
-              [resourceKey]: false,
-            };
-          }
-
-          const nextStatus: Partial<Record<KeyedResourceKey, ResourceStatus>> =
-            {
-              ...data.status,
-              [resourceKey]: "Success" as ResourceStatus,
-            };
-
-          const nextData: KeyedResourceData<KeyedResourceKey, unknown> = {
-            ...data,
-            entities: {
-              ...data.entities,
-              [resourceKey]: value,
-            } as Partial<Record<KeyedResourceKey, unknown>>,
-            isLoading: nextIsLoading,
-            ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
-            status: nextStatus,
-            errors: withoutKey(data.errors, resourceKey),
-          };
-
-          const patch: Partial<ResourceState<unknown>> = {
-            data: nextData,
-            isLoading: isAnyKeyLoading(nextIsLoading),
-            status: undefined,
-            errors: undefined,
-          };
-          if (nextIsRefreshing !== undefined || state.isRefreshing !== undefined) {
-            patch.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
-          }
-
-          syncStore.update(storeKey, patch);
+  return <R>(source: Observable<R>): Observable<R> =>
+    defer(() => {
+      const { record: currentData } = getKeyedData(syncStore, storeKey);
+      const keyedLoadingData: KeyedResourceRecord = {
+        ...currentData,
+        [resourceKey]: {
+          ...currentData[resourceKey],
+          isLoading: true,
+          status: undefined,
+          errors: undefined,
         },
-        error: (error: unknown) => {
-          const storeSignal = syncStore.get(storeKey);
-          const state = storeSignal();
-          const data =
-            (state.data as
-              | KeyedResourceData<KeyedResourceKey, unknown>
-              | undefined) ??
-            createKeyedResourceData<KeyedResourceKey, unknown>();
+      };
 
-          const nextIsLoading = {
-            ...data.isLoading,
-            [resourceKey]: false,
-          } as Partial<Record<KeyedResourceKey, boolean>>;
+      syncStore.update(storeKey, {
+        data: keyedLoadingData as unknown as KeyedResourceData<
+          KeyedResourceKey,
+          unknown
+        >,
+        isLoading: true,
+        status: undefined,
+        errors: undefined,
+      });
 
-          let nextIsRefreshing = data.isRefreshing;
-          if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
-            nextIsRefreshing = {
-              ...nextIsRefreshing,
-              [resourceKey]: false,
-            };
-          }
+      let pipeline = source.pipe(
+        tap({
+          next: (response: R) => {
+            const value = mapResponse ? mapResponse(response as never) : response;
+            const { state, record: data } = getKeyedData(syncStore, storeKey);
+            const prevEntry = data[resourceKey];
 
-          const nextStatus: Partial<Record<KeyedResourceKey, ResourceStatus>> =
-            {
-              ...data.status,
-              [resourceKey]: "Error" as ResourceStatus,
-            };
-
-          const nextErrors: Partial<Record<KeyedResourceKey, ResourceErrors>> =
-            {
-              ...data.errors,
-              [resourceKey]: normalizeError(error),
+            const nextData: KeyedResourceRecord = {
+              ...data,
+              [resourceKey]: {
+                data: value,
+                isLoading: false,
+                ...(prevEntry?.isRefreshing !== undefined
+                  ? { isRefreshing: false }
+                  : {}),
+                status: "Success" as const,
+                errors: undefined,
+              },
             };
 
-          const nextData: KeyedResourceData<KeyedResourceKey, unknown> = {
-            ...data,
-            isLoading: nextIsLoading,
-            ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
-            status: nextStatus,
-            errors: nextErrors,
-          };
+            const patch: Partial<ResourceState<unknown>> = {
+              data: nextData as unknown as KeyedResourceData<
+                KeyedResourceKey,
+                unknown
+              >,
+              isLoading: isAnyKeyLoading(nextData),
+              status: undefined,
+              errors: undefined,
+            };
+            if (
+              state.isRefreshing !== undefined ||
+              prevEntry?.isRefreshing !== undefined
+            ) {
+              patch.isRefreshing = isAnyKeyRefreshing(nextData);
+            }
 
-          const patch: Partial<ResourceState<unknown>> = {
-            data: nextData,
-            isLoading: isAnyKeyLoading(nextIsLoading),
-            status: undefined,
-            errors: undefined,
-          };
-          if (nextIsRefreshing !== undefined || state.isRefreshing !== undefined) {
-            patch.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
-          }
+            syncStore.update(storeKey, patch);
+          },
+          error: (error: unknown) => {
+            const { state, record: data } = getKeyedData(syncStore, storeKey);
+            const prevEntry = data[resourceKey];
 
-          syncStore.update(storeKey, patch, {
-            deadLetter: createDeadLetterMeta(error, options.deadLetterCommand),
-          });
-        },
-      })
-    );
+            const nextData: KeyedResourceRecord = {
+              ...data,
+              [resourceKey]: {
+                ...prevEntry,
+                isLoading: false,
+                ...(prevEntry?.isRefreshing !== undefined
+                  ? { isRefreshing: false }
+                  : {}),
+                status: "Error" as const,
+                errors: normalizeError(error),
+              },
+            };
 
-    if (completeOnFirstEmission) {
-      pipeline = pipeline.pipe(take(1));
-    }
+            const patch: Partial<ResourceState<unknown>> = {
+              data: nextData as unknown as KeyedResourceData<
+                KeyedResourceKey,
+                unknown
+              >,
+              isLoading: isAnyKeyLoading(nextData),
+              status: undefined,
+              errors: undefined,
+            };
+            if (
+              state.isRefreshing !== undefined ||
+              prevEntry?.isRefreshing !== undefined
+            ) {
+              patch.isRefreshing = isAnyKeyRefreshing(nextData);
+            }
 
-    if (callbackAfterComplete) {
-      pipeline = pipeline.pipe(finalize(callbackAfterComplete));
-    }
+            syncStore.update(storeKey, patch, {
+              deadLetter: createDeadLetterMeta(
+                error,
+                options.deadLetterCommand
+              ),
+            });
+          },
+        })
+      );
 
-    return pipeline;
-  };
+      if (completeOnFirstEmission) {
+        pipeline = pipeline.pipe(take(1));
+      }
+
+      if (callbackAfterComplete) {
+        pipeline = pipeline.pipe(finalize(callbackAfterComplete));
+      }
+
+      return pipeline;
+    });
 }

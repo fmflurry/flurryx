@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] — 2026-12-28
+
+### Restored & Unified (100% backward-compatible with `1.3.5` + all `1.4.0` features)
+
+- **Keyed resource model & `.for(idOrSignal)` signal API (`@flurryx/core`, `@flurryx/store`)** — restored `KeyedResourceData<TKey, TValue> = Partial<Record<TKey, ResourceState<TValue>>>` (with `isRefreshing` SWR support per entry) and `store.get('KEY').for(idOrSignal)` pure read-only Angular signals (safe inside `computed()` without `NG0600`), alongside `store.selectKeyed(key, idOrSignal)`.
+- **Non-destructive cache invalidation (`@flurryx/store`, `@flurryx/rx`)** — restored `store.invalidateCacheFor(key, resourceKey?)` and `store.onCacheInvalidate(key, cb)`, wired automatically into `createLoader`, `createKeyedLoader`, `@SkipIfCached`, `mirrorKey`, and `collectKeyed` so caches can be invalidated without wiping visible UI state.
+- **Bidirectional `mirrorKey` (`@flurryx/store`)** — restored default `direction: 'bidirectional'` with loop prevention and cache-invalidation forwarding (pass `{ direction: 'source-to-target' }` for one-way mirroring), combined with `1.4.0`'s `syncInitial` and `DestroyRef` support.
+- **Angular `NG0600` & keyed initialization fixes (`@flurryx/store`)** — wrapped `LazyStore.getOrCreate()` key-registry updates in Angular `untracked()`, ensured `startKeyedLoading` / `startKeyedRefreshing` initialize empty keyed maps on first fetch, and added `historyLimit` as an alias for `maxHistory` on `StoreOptions`.
+
 ## [1.4.0] — 2026-12-28
 
 ### Added

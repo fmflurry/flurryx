@@ -298,4 +298,65 @@ describe("createKeyedLoader", () => {
     loader.invalidate();
     expect(view1.entity()).toBeUndefined();
   });
+
+  it("clears loader cache without wiping store state on store.invalidateCacheFor()", () => {
+    let calls = 0;
+    const tasksLoader = createLoader(
+      store,
+      "TASKS",
+      () => {
+        calls++;
+        return of([{ id: String(calls), title: `Batch ${calls}` }]);
+      },
+      { cache: true }
+    );
+
+    tasksLoader.load();
+    tasksLoader.load();
+    expect(calls).toBe(1);
+
+    // invalidateCacheFor clears cache without clearing current data
+    store.invalidateCacheFor("TASKS");
+    expect(store.get("TASKS")().data).toEqual([{ id: "1", title: "Batch 1" }]);
+
+    tasksLoader.load();
+    expect(calls).toBe(2);
+    expect(store.get("TASKS")().data).toEqual([{ id: "2", title: "Batch 2" }]);
+
+    // Keyed invalidateCacheFor(key, id) invalidates only that entity's cache
+    let calls1 = 0;
+    let calls2 = 0;
+    const keyedLoader = createKeyedLoader(
+      store,
+      "TASK_DETAIL",
+      (id: string) => {
+        if (id === "1") {
+          calls1++;
+          return of({ id, title: `One v${calls1}` });
+        }
+        calls2++;
+        return of({ id, title: `Two v${calls2}` });
+      },
+      { cache: true }
+    );
+
+    keyedLoader.load("1");
+    keyedLoader.load("2");
+    keyedLoader.load("1");
+    keyedLoader.load("2");
+    expect(calls1).toBe(1);
+    expect(calls2).toBe(1);
+
+    store.invalidateCacheFor("TASK_DETAIL", "1");
+    expect(store.get("TASK_DETAIL").for("1")().data?.title).toBe("One v1");
+
+    keyedLoader.load("1");
+    keyedLoader.load("2");
+    expect(calls1).toBe(2);
+    expect(calls2).toBe(1);
+
+    store.invalidateCacheFor("TASK_DETAIL");
+    keyedLoader.load("2");
+    expect(calls2).toBe(2);
+  });
 });

@@ -29,3 +29,19 @@ export function signal<T>(initialValue: T): WritableSignal<T> {
 export function computed<T>(fn: () => T): Signal<T> {
   return (() => fn()) as Signal<T>;
 }
+
+export class DestroyRef {
+  onDestroy(_fn: () => void): () => void {
+    return () => {};
+  }
+}
+
+export class InjectionToken<T> {
+  constructor(
+    public readonly description: string,
+    public readonly options?: {
+      providedIn?: string | null;
+      factory: () => T;
+    }
+  ) {}
+}

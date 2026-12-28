@@ -1,5 +1,12 @@
 import { finalize, Observable, take, tap } from "rxjs";
-import type { BaseStore, IStore, StoreDeadLetterCommand } from "@flurryx/store";
+import type {
+  BaseStore,
+  IStore,
+  StoreDataShape,
+  StoreDeadLetterCommand,
+  StoreKey,
+  StoreResourceValue,
+} from "@flurryx/store";
 import type { ResourceState } from "@flurryx/core";
 import {
   defaultErrorNormalizer,
@@ -61,13 +68,17 @@ interface SyncToStoreRuntimeStore {
  */
 export function syncToStore<
   TEnum extends Record<string, string | number>,
-  TData extends { [K in keyof TEnum]: ResourceState<unknown> },
-  K extends keyof TData
+  TData extends StoreDataShape<TData> & {
+    [K in keyof TEnum]: ResourceState<unknown>;
+  },
+  K extends StoreKey<TData>
 >(
   store: BaseStore<TEnum, TData>,
   key: K,
   options?: SyncToStoreOptions
-): <R>(source: Observable<R>) => Observable<R>;
+): <R extends StoreResourceValue<TData, K>>(
+  source: Observable<R>
+) => Observable<R>;
 
 /**
  * Syncs an Observable result into a `ResourceState` slot on a Flurryx store.
@@ -86,19 +97,22 @@ export function syncToStore<
  * @returns An RxJS operator function that syncs source emissions into the store.
  */
 export function syncToStore<
-  TData extends { [K in keyof TData]: ResourceState<unknown> },
-  K extends keyof TData
+  TData extends StoreDataShape<TData>,
+  K extends StoreKey<TData>
 >(
   store: IStore<TData>,
   key: K,
   options?: SyncToStoreOptions
-): <R>(source: Observable<R>) => Observable<R>;
+): <R extends StoreResourceValue<TData, K>>(
+  source: Observable<R>
+) => Observable<R>;
 
 export function syncToStore(
   store: unknown,
   key: PropertyKey,
-  options: SyncToStoreOptions = { completeOnFirstEmission: true }
+  options: SyncToStoreOptions = {}
 ) {
+  const completeOnFirstEmission = options.completeOnFirstEmission ?? true;
   const normalizeError = options.errorNormalizer ?? defaultErrorNormalizer;
   const syncStore = store as SyncToStoreRuntimeStore;
 
@@ -109,6 +123,7 @@ export function syncToStore(
           syncStore.update(key, {
             data,
             isLoading: false,
+            isRefreshing: false,
             status: "Success",
             errors: undefined,
           });
@@ -117,6 +132,7 @@ export function syncToStore(
           syncStore.update(key, {
             data: undefined,
             isLoading: false,
+            isRefreshing: false,
             status: "Error",
             errors: normalizeError(error),
           }, {
@@ -126,7 +142,7 @@ export function syncToStore(
       })
     );
 
-    if (options.completeOnFirstEmission) {
+    if (completeOnFirstEmission) {
       pipeline = pipeline.pipe(take(1));
     }
 

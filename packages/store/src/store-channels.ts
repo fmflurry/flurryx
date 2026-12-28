@@ -68,6 +68,15 @@ export interface StoreMessageChannelOptions<
   readonly channel?: StoreMessageChannel<TData, TKey>;
 }
 
+/** Options for {@link createInMemoryStoreMessageChannel}. */
+export interface InMemoryStoreMessageChannelOptions {
+  /**
+   * Optional maximum number of messages to retain (must be >= 1).
+   * When exceeded, the oldest messages are evicted in O(1).
+   */
+  readonly maxMessages?: number;
+}
+
 /** Options for {@link createCompositeStoreMessageChannel}. The first channel is the primary (reads + id allocation); replicas receive all writes. */
 export interface CompositeStoreMessageChannelOptions<
   TData extends StoreDataShape<TData>,
@@ -83,6 +92,11 @@ export interface StorageStoreMessageChannelOptions<
 > {
   readonly storage: StoreMessageChannelStorage;
   readonly storageKey: string;
+  /**
+   * Optional maximum number of messages to persist (must be >= 1).
+   * When exceeded, the oldest messages are evicted before writing.
+   */
+  readonly maxMessages?: number;
   readonly serialize?: (
     state: PersistedStoreMessageChannelState<TData, TKey>
   ) => string;
@@ -116,6 +130,8 @@ type SerializedStoreMessageChannelValue =
   | boolean
   | number
   | string
+  | readonly SerializedStoreMessageChannelValue[]
+  | { readonly [key: string]: SerializedStoreMessageChannelValue }
   | {
       readonly __flurryxType: "undefined";
     }
@@ -163,6 +179,15 @@ function serializeStoreMessageChannelValue(
     return value;
   }
 
+  if (Array.isArray(value)) {
+    const length = value.length;
+    const out = new Array<SerializedStoreMessageChannelValue>(length);
+    for (let i = 0; i < length; i++) {
+      out[i] = serializeStoreMessageChannelValue(value[i]);
+    }
+    return out;
+  }
+
   if (value instanceof Date) {
     return {
       __flurryxType: "date",
@@ -171,43 +196,53 @@ function serializeStoreMessageChannelValue(
   }
 
   if (value instanceof Map) {
-    return {
-      __flurryxType: "map",
-      entries: Array.from(value.entries(), ([key, entryValue]) => [
+    const entries: [
+      SerializedStoreMessageChannelValue,
+      SerializedStoreMessageChannelValue
+    ][] = [];
+    for (const [key, entryValue] of value) {
+      entries.push([
         serializeStoreMessageChannelValue(key),
         serializeStoreMessageChannelValue(entryValue),
-      ]),
+      ]);
+    }
+    return {
+      __flurryxType: "map",
+      entries,
     };
   }
 
   if (value instanceof Set) {
+    const values: SerializedStoreMessageChannelValue[] = [];
+    for (const entryValue of value) {
+      values.push(serializeStoreMessageChannelValue(entryValue));
+    }
     return {
       __flurryxType: "set",
-      values: Array.from(value.values(), (entryValue) =>
-        serializeStoreMessageChannelValue(entryValue)
-      ),
-    };
-  }
-
-  if (Array.isArray(value)) {
-    return {
-      __flurryxType: "array",
-      values: value.map((entryValue) =>
-        serializeStoreMessageChannelValue(entryValue)
-      ),
+      values,
     };
   }
 
   if (typeof value === "object") {
-    return {
-      __flurryxType: "object",
-      entries: Object.entries(value as Record<string, unknown>).map(
-        ([key, entryValue]) => [
+    const record = value as Record<string, unknown>;
+    // Escape objects that literally carry a "__flurryxType" property so they cannot collide with tags
+    if (Object.prototype.hasOwnProperty.call(record, "__flurryxType")) {
+      return {
+        __flurryxType: "object",
+        entries: Object.entries(record).map(([key, entryValue]) => [
           key,
           serializeStoreMessageChannelValue(entryValue),
-        ]
-      ),
-    };
+        ]),
+      };
+    }
+
+    const keys = Object.keys(record);
+    const out: Record<string, SerializedStoreMessageChannelValue> = {};
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      out[key] = serializeStoreMessageChannelValue(record[key]);
+    }
+    return out;
   }
 
   throw new Error("Store message channel cannot serialize this value");
@@ -225,36 +260,70 @@ function deserializeStoreMessageChannelValue(
     return value;
   }
 
-  switch (value.__flurryxType) {
-    case "undefined":
-      return undefined;
-    case "date":
-      return new Date(value.value);
-    case "array":
-      return value.values.map((entryValue) =>
-        deserializeStoreMessageChannelValue(entryValue)
-      );
-    case "set":
-      return new Set(
-        value.values.map((entryValue) =>
-          deserializeStoreMessageChannelValue(entryValue)
-        )
-      );
-    case "map":
-      return new Map(
-        value.entries.map(([key, entryValue]) => [
-          deserializeStoreMessageChannelValue(key),
-          deserializeStoreMessageChannelValue(entryValue),
-        ])
-      );
-    case "object": {
-      const result: Record<string, unknown> = {};
-      value.entries.forEach(([key, entryValue]) => {
-        result[key] = deserializeStoreMessageChannelValue(entryValue);
-      });
-      return result;
+  if (Array.isArray(value)) {
+    const length = value.length;
+    const out = new Array<unknown>(length);
+    for (let i = 0; i < length; i++) {
+      out[i] = deserializeStoreMessageChannelValue(value[i]!);
+    }
+    return out;
+  }
+
+  const record = value as Record<string, unknown>;
+  const tag = record["__flurryxType"];
+
+  if (typeof tag === "string") {
+    switch (tag) {
+      case "undefined":
+        return undefined;
+      case "date":
+        return new Date(record["value"] as string);
+      case "array":
+        return (
+          record["values"] as readonly SerializedStoreMessageChannelValue[]
+        ).map((entryValue) => deserializeStoreMessageChannelValue(entryValue));
+      case "set":
+        return new Set(
+          (
+            record["values"] as readonly SerializedStoreMessageChannelValue[]
+          ).map((entryValue) => deserializeStoreMessageChannelValue(entryValue))
+        );
+      case "map":
+        return new Map(
+          (
+            record["entries"] as readonly [
+              SerializedStoreMessageChannelValue,
+              SerializedStoreMessageChannelValue
+            ][]
+          ).map(([key, entryValue]) => [
+            deserializeStoreMessageChannelValue(key),
+            deserializeStoreMessageChannelValue(entryValue),
+          ])
+        );
+      case "object": {
+        const result: Record<string, unknown> = {};
+        const entries = record["entries"] as readonly [
+          string,
+          SerializedStoreMessageChannelValue
+        ][];
+        for (let i = 0; i < entries.length; i++) {
+          const [key, entryValue] = entries[i]!;
+          result[key] = deserializeStoreMessageChannelValue(entryValue);
+        }
+        return result;
+      }
     }
   }
+
+  const result: Record<string, unknown> = {};
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    result[key] = deserializeStoreMessageChannelValue(
+      record[key] as SerializedStoreMessageChannelValue
+    );
+  }
+  return result;
 }
 
 function defaultSerializeStoreMessageChannelState<
@@ -341,41 +410,61 @@ function resolveGlobalStorage(
 // ---------------------------------------------------------------------------
 
 /**
- * Creates an in-memory message channel. Messages are stored in a JavaScript array
- * and lost on page refresh. This is the default channel when no `channel` option is provided.
+ * Creates an in-memory message channel backed by a `Map` for O(1) publish, lookup,
+ * and update. Messages are lost on page refresh. This is the default channel when
+ * no `channel` option is provided.
  */
 export function createInMemoryStoreMessageChannel<
   TData extends StoreDataShape<TData>,
   TKey extends StoreKey<TData> = StoreKey<TData>
->(): StoreMessageChannel<TData, TKey> {
-  let messages: StoreMessageRecord<TData, TKey>[] = [];
+>(
+  options?: InMemoryStoreMessageChannelOptions
+): StoreMessageChannel<TData, TKey> {
+  const maxMessages =
+    options?.maxMessages !== undefined && options.maxMessages >= 1
+      ? Math.floor(options.maxMessages)
+      : undefined;
+  const messagesById = new Map<number, StoreMessageRecord<TData, TKey>>();
   let nextId = 1;
+
+  function enforceMaxMessages(): void {
+    if (maxMessages === undefined) {
+      return;
+    }
+    while (messagesById.size > maxMessages) {
+      const oldestKey = messagesById.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      messagesById.delete(oldestKey);
+    }
+  }
 
   return {
     publish(message) {
       const record = createInitialStoreMessageRecord(nextId++, message);
-      messages = [...messages, record];
+      messagesById.set(record.id, record);
+      enforceMaxMessages();
       return cloneValue(record);
     },
     getMessage(id) {
-      const record = messages.find((entry) => entry.id === id);
+      const record = messagesById.get(id);
       return record ? cloneValue(record) : undefined;
     },
     getMessages() {
-      return messages.map((entry) => cloneValue(entry));
+      const result = new Array<StoreMessageRecord<TData, TKey>>(
+        messagesById.size
+      );
+      let i = 0;
+      for (const entry of messagesById.values()) {
+        result[i++] = cloneValue(entry);
+      }
+      return result;
     },
     saveMessage(entry) {
       const record = cloneValue(entry);
-      const existingIndex = messages.findIndex(
-        (candidate) => candidate.id === record.id
-      );
-
-      if (existingIndex === -1) {
-        messages = [...messages, record];
-      } else {
-        messages = messages.map((c, i) => (i === existingIndex ? record : c));
-      }
-
+      messagesById.set(record.id, record);
+      enforceMaxMessages();
       nextId = Math.max(nextId, record.id + 1);
     },
   };
@@ -399,51 +488,118 @@ export function createStorageStoreMessageChannel<
   const deserialize =
     options.deserialize ??
     defaultDeserializeStoreMessageChannelState<TData, TKey>;
+  const maxMessages =
+    options.maxMessages !== undefined && options.maxMessages >= 1
+      ? Math.floor(options.maxMessages)
+      : undefined;
+
+  // Cache parsed state keyed by the raw serialized string so consecutive reads/writes
+  // avoid re-parsing JSON while still picking up external writes in shared storage.
+  let cachedRaw: string | null | undefined = undefined;
+  let cachedState: PersistedStoreMessageChannelState<TData, TKey> | null = null;
 
   function readState(): PersistedStoreMessageChannelState<TData, TKey> {
     const rawState = options.storage.getItem(options.storageKey);
     if (rawState === null) {
-      return { nextId: 1, messages: [] };
+      cachedRaw = null;
+      cachedState = { nextId: 1, messages: [] };
+      return cachedState;
     }
+
+    if (rawState === cachedRaw && cachedState !== null) {
+      return cachedState;
+    }
+
     try {
-      return normalizeStoreMessageChannelState(deserialize(rawState));
+      const parsed = normalizeStoreMessageChannelState(deserialize(rawState));
+      cachedRaw = rawState;
+      cachedState = parsed;
+      return parsed;
     } catch {
-      return { nextId: 1, messages: [] };
+      cachedRaw = rawState;
+      cachedState = { nextId: 1, messages: [] };
+      return cachedState;
+    }
+  }
+
+  function tryPersist(
+    nextId: number,
+    messages: readonly StoreMessageRecord<TData, TKey>[]
+  ): boolean {
+    const candidate: PersistedStoreMessageChannelState<TData, TKey> = {
+      nextId,
+      messages,
+    };
+    const serialized = serialize(candidate);
+    try {
+      options.storage.setItem(options.storageKey, serialized);
+      cachedRaw = serialized;
+      cachedState = candidate;
+      return true;
+    } catch (error: unknown) {
+      if (!isQuotaExceededError(error)) {
+        throw error;
+      }
+      return false;
     }
   }
 
   function writeState(
     state: PersistedStoreMessageChannelState<TData, TKey>
   ): void {
-    const normalized = normalizeStoreMessageChannelState(state);
-    try {
-      options.storage.setItem(options.storageKey, serialize(normalized));
-    } catch (error: unknown) {
-      if (!isQuotaExceededError(error) || normalized.messages.length === 0) {
-        throw error;
-      }
-      // Evict oldest messages one at a time until the write succeeds
-      let remaining = [...normalized.messages];
-      while (remaining.length > 0) {
-        remaining = remaining.slice(1);
-        try {
-          options.storage.setItem(
-            options.storageKey,
-            serialize({ nextId: normalized.nextId, messages: remaining })
-          );
-          return;
-        } catch (retryError: unknown) {
-          if (!isQuotaExceededError(retryError)) {
-            throw retryError;
-          }
-        }
-      }
-      // All messages evicted — write empty state
+    const boundedMessages =
+      maxMessages !== undefined && state.messages.length > maxMessages
+        ? state.messages.slice(state.messages.length - maxMessages)
+        : state.messages;
+    const maxId = boundedMessages.reduce(
+      (currentMax, entry) => Math.max(currentMax, entry.id),
+      0
+    );
+    const nextId = Math.max(state.nextId, maxId + 1);
+
+    if (tryPersist(nextId, boundedMessages)) {
+      return;
+    }
+
+    if (boundedMessages.length === 0) {
+      // Surface the original quota error when even an empty state cannot be written
       options.storage.setItem(
         options.storageKey,
-        serialize({ nextId: normalized.nextId, messages: [] })
+        serialize({ nextId, messages: [] })
       );
+      return;
     }
+
+    // Exponentially evict oldest messages (1, 2, 4, 8, ...) for O(log M) quota recovery
+    let remaining = boundedMessages;
+    let evictCount = 1;
+    while (remaining.length > 0) {
+      const drop = Math.min(evictCount, remaining.length);
+      remaining = remaining.slice(drop);
+      if (remaining.length === 0) {
+        break;
+      }
+      if (tryPersist(nextId, remaining)) {
+        return;
+      }
+      evictCount *= 2;
+    }
+
+    // Before giving up on all messages, try keeping just the newest message
+    const newest = boundedMessages[boundedMessages.length - 1];
+    if (newest && boundedMessages.length > 1 && tryPersist(nextId, [newest])) {
+      return;
+    }
+
+    // All messages evicted — write empty state
+    const emptyState: PersistedStoreMessageChannelState<TData, TKey> = {
+      nextId,
+      messages: [],
+    };
+    const serializedEmpty = serialize(emptyState);
+    options.storage.setItem(options.storageKey, serializedEmpty);
+    cachedRaw = serializedEmpty;
+    cachedState = emptyState;
   }
 
   return {
@@ -459,30 +615,47 @@ export function createStorageStoreMessageChannel<
       return cloneValue(record);
     },
     getMessage(id) {
-      const record = readState().messages.find((entry) => entry.id === id);
-      return record ? cloneValue(record) : undefined;
+      const messages = readState().messages;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const entry = messages[i]!;
+        if (entry.id === id) {
+          return cloneValue(entry);
+        }
+      }
+      return undefined;
     },
     getMessages() {
-      return readState().messages.map((entry) => cloneValue(entry));
+      const messages = readState().messages;
+      const result = new Array<StoreMessageRecord<TData, TKey>>(messages.length);
+      for (let i = 0; i < messages.length; i++) {
+        result[i] = cloneValue(messages[i]!);
+      }
+      return result;
     },
     saveMessage(entry) {
       const state = readState();
       const record = cloneValue(entry);
-      const existingIndex = state.messages.findIndex(
-        (candidate) => candidate.id === record.id
-      );
+      const messages = state.messages;
+
+      // Fast path: most saveMessage calls update the latest published record
+      let existingIndex = -1;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]!.id === record.id) {
+          existingIndex = i;
+          break;
+        }
+      }
 
       if (existingIndex === -1) {
         writeState({
           nextId: Math.max(state.nextId, record.id + 1),
-          messages: [...state.messages, record],
+          messages: [...messages, record],
         });
         return;
       }
 
-      const nextMessages = state.messages.map((c, i) =>
-        i === existingIndex ? record : c
-      );
+      const nextMessages = messages.slice();
+      nextMessages[existingIndex] = record;
 
       writeState({
         nextId: Math.max(state.nextId, record.id + 1),

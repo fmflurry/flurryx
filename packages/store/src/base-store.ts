@@ -1,12 +1,17 @@
 import { signal, type Signal, WritableSignal } from "@angular/core";
-import { ResourceState, type KeyedResourceKey } from "@flurryx/core";
+import { ResourceState } from "@flurryx/core";
 import type {
   IStore,
+  KeyedResourceEntryKey,
+  KeyedResourceEntryValue,
+  KeyedStoreKey,
   StoreDataShape,
   StoreKey,
   StoreOptions,
+  StoreResourceValue,
   StoreUpdateOptions,
 } from "./types";
+import { selectKeyed, selectResource, type KeyedEntityView, type ResourceView } from "./selectors";
 import { cloneValue } from "./store-clone";
 import {
   createStoreHistory,
@@ -23,9 +28,11 @@ import {
   createClearAllMessage,
   createStartLoadingMessage,
   createStopLoadingMessage,
+  createStartRefreshingMessage,
   createUpdateKeyedOneMessage,
   createClearKeyedOneMessage,
   createStartKeyedLoadingMessage,
+  createStartKeyedRefreshingMessage,
 } from "./store-message-consumer";
 
 type UpdateHooksMap = Map<
@@ -188,6 +195,8 @@ export abstract class BaseStore<
       getAllKeys: () => this.storeKeys,
       applyMessage: (message) => consumer.applyMessage(message),
       channel: options?.channel,
+      maxHistory: options?.maxHistory,
+      hydrate: options?.hydrate,
     });
 
     this.history = this.historyDriver.historySignal;
@@ -195,7 +204,10 @@ export abstract class BaseStore<
     this.currentIndex = this.historyDriver.currentIndexSignal;
     this.keys = signal([...this.storeKeys]).asReadonly();
 
-    trackStore(this);
+    trackStore(this, {
+      registry: options?.registry,
+      isolateRegistry: options?.isolateRegistry,
+    });
   }
 
   /**
@@ -206,6 +218,23 @@ export abstract class BaseStore<
    */
   get<K extends StoreKey<TData>>(key: K): Signal<TData[K]> {
     return this.signalsState.get(key.toString()) as unknown as Signal<TData[K]>;
+  }
+
+  /** @inheritDoc */
+  select<K extends StoreKey<TData>>(
+    key: K
+  ): ResourceView<StoreResourceValue<TData, K>> {
+    return selectResource(this, key);
+  }
+
+  /** @inheritDoc */
+  selectKeyed<K extends KeyedStoreKey<TData>>(
+    key: K,
+    resourceKey:
+      | KeyedResourceEntryKey<TData, K>
+      | (() => KeyedResourceEntryKey<TData, K> | undefined)
+  ): KeyedEntityView<KeyedResourceEntryValue<TData, K>> {
+    return selectKeyed(this, key, resourceKey);
   }
 
   /**
@@ -299,6 +328,15 @@ export abstract class BaseStore<
   }
 
   /**
+   * Marks a slot as revalidating in the background (SWR) while keeping existing `data` visible.
+   *
+   * @param key - The slot to mark as refreshing.
+   */
+  startRefreshing<K extends StoreKey<TData>>(key: K): void {
+    this.historyDriver.publish(createStartRefreshingMessage<TData, K>(key));
+  }
+
+  /**
    * Merges a single entity into a {@link KeyedResourceData} slot.
    * Sets its status to `'Success'` and clears per-key errors.
    * The top-level `isLoading` is recalculated based on remaining loading keys.
@@ -307,10 +345,10 @@ export abstract class BaseStore<
    * @param resourceKey - The entity identifier (e.g. `'inv-123'`).
    * @param entity - The entity value to store.
    */
-  updateKeyedOne<K extends StoreKey<TData>>(
+  updateKeyedOne<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey,
-    entity: unknown
+    resourceKey: KeyedResourceEntryKey<TData, K>,
+    entity: KeyedResourceEntryValue<TData, K>
   ): void {
     this.historyDriver.publish(
       createUpdateKeyedOneMessage<TData, K>(
@@ -329,9 +367,9 @@ export abstract class BaseStore<
    * @param key - The keyed slot name.
    * @param resourceKey - The entity identifier to remove.
    */
-  clearKeyedOne<K extends StoreKey<TData>>(
+  clearKeyedOne<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey
+    resourceKey: KeyedResourceEntryKey<TData, K>
   ): void {
     this.historyDriver.publish(
       createClearKeyedOneMessage<TData, K>(key, resourceKey)
@@ -346,12 +384,25 @@ export abstract class BaseStore<
    * @param key - The keyed slot name.
    * @param resourceKey - The entity identifier to mark as loading.
    */
-  startKeyedLoading<K extends StoreKey<TData>>(
+  startKeyedLoading<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey
+    resourceKey: KeyedResourceEntryKey<TData, K>
   ): void {
     this.historyDriver.publish(
       createStartKeyedLoadingMessage<TData, K>(key, resourceKey)
+    );
+  }
+
+  /**
+   * Marks a single entity within a keyed slot as revalidating in the background (SWR)
+   * while preserving its existing entity value.
+   */
+  startKeyedRefreshing<K extends KeyedStoreKey<TData>>(
+    key: K,
+    resourceKey: KeyedResourceEntryKey<TData, K>
+  ): void {
+    this.historyDriver.publish(
+      createStartKeyedRefreshingMessage<TData, K>(key, resourceKey)
     );
   }
 

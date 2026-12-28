@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { of, throwError } from "rxjs";
+import { of, throwError, Subject } from "rxjs";
 
 vi.mock("@angular/core", async () => {
   return import("../__mocks__/@angular/core");
@@ -149,5 +149,54 @@ describe("syncToKeyedStore", () => {
     expect(data.errors["k1"]).toEqual([
       { code: "KEYED_ERR", message: "keyed error" },
     ]);
+  });
+
+  it("should still complete after first emission when other options are provided", () => {
+    const subject = new Subject<{ id: string; name: string }>();
+    const next = vi.fn();
+    const complete = vi.fn();
+    const callback = vi.fn();
+
+    subject
+      .pipe(
+        syncToKeyedStore(store, TestEnum.ITEMS, "1", {
+          callbackAfterComplete: callback,
+        })
+      )
+      .subscribe({ next, complete });
+
+    subject.next({ id: "1", name: "First" });
+    subject.next({ id: "1", name: "Second" });
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(callback).toHaveBeenCalledTimes(1);
+  });
+
+  it("should enforce entity and key types at compile time", () => {
+    if (false) {
+      // @ts-expect-error wrong entity shape for keyed slot
+      of({ wrong: true }).pipe(syncToKeyedStore(store, TestEnum.ITEMS, "1")).subscribe();
+      // @ts-expect-error number key is not assignable to string key
+      of({ id: "1", name: "ok" }).pipe(syncToKeyedStore(store, TestEnum.ITEMS, 123)).subscribe();
+    }
+    expect(true).toBe(true);
+  });
+
+  it("should clear isRefreshing on keyed success and error", () => {
+    store.updateKeyedOne(TestEnum.ITEMS, "1", { id: "1", name: "Old" });
+    store.startKeyedRefreshing(TestEnum.ITEMS, "1");
+    expect(store.selectKeyed(TestEnum.ITEMS, "1").isRefreshing()).toBe(true);
+
+    of({ id: "1", name: "Fresh" })
+      .pipe(syncToKeyedStore(store, TestEnum.ITEMS, "1"))
+      .subscribe();
+    expect(store.selectKeyed(TestEnum.ITEMS, "1").isRefreshing()).toBe(false);
+
+    store.startKeyedRefreshing(TestEnum.ITEMS, "1");
+    throwError(() => new Error("err"))
+      .pipe(syncToKeyedStore(store, TestEnum.ITEMS, "1"))
+      .subscribe({ error: () => {} });
+    expect(store.selectKeyed(TestEnum.ITEMS, "1").isRefreshing()).toBe(false);
   });
 });

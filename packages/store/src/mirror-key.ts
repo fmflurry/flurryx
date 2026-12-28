@@ -5,6 +5,12 @@ import type { IStore, StoreDataShape, StoreKey } from "./types";
  */
 export interface MirrorOptions {
   /**
+   * When `true`, immediately copies the source slot's current state into the
+   * target slot if the source already holds data, loading, status, or errors.
+   * @default false
+   */
+  syncInitial?: boolean;
+  /**
    * Angular `DestroyRef` (or any object with an `onDestroy` method) for
    * automatic cleanup. When provided, the mirror stops when the ref is destroyed.
    */
@@ -39,12 +45,27 @@ export function mirrorKey<
   const resolvedOptions =
     typeof targetKeyOrOptions === "object" ? targetKeyOrOptions : options;
 
-  const cleanup = source.onUpdate(sourceKey, (state) => {
+  const syncState = (state: TSource[StoreKey<TSource>]) => {
     target.update(
       resolvedTargetKey,
       state as unknown as Partial<TTarget[StoreKey<TTarget>]>
     );
-  });
+  };
+
+  if (resolvedOptions?.syncInitial) {
+    const initial = source.get(sourceKey)();
+    if (
+      initial.data !== undefined ||
+      initial.isLoading === true ||
+      initial.isRefreshing === true ||
+      initial.status !== undefined ||
+      initial.errors !== undefined
+    ) {
+      syncState(initial);
+    }
+  }
+
+  const cleanup = source.onUpdate(sourceKey, syncState);
 
   if (resolvedOptions?.destroyRef) {
     resolvedOptions.destroyRef.onDestroy(cleanup);

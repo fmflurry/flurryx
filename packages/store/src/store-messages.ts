@@ -58,6 +58,17 @@ export type StopLoadingStoreMessage<
   };
 }[TKey];
 
+/** Message produced by `store.startRefreshing(key)` — sets `isRefreshing: true` while preserving existing `data`. */
+export type StartRefreshingStoreMessage<
+  TData extends StoreDataShape<TData>,
+  TKey extends StoreKey<TData> = StoreKey<TData>
+> = {
+  readonly [K in TKey]: {
+    readonly type: "startRefreshing";
+    readonly key: K;
+  };
+}[TKey];
+
 /** Message produced by `store.updateKeyedOne(key, resourceKey, entity)` — merges a single entity into a keyed slot. */
 export type UpdateKeyedOneStoreMessage<
   TData extends StoreDataShape<TData>,
@@ -95,6 +106,18 @@ export type StartKeyedLoadingStoreMessage<
   };
 }[KeyedStoreKey<TData, TKey>];
 
+/** Message produced by `store.startKeyedRefreshing(key, resourceKey)` — marks a single entity as refreshing in the background. */
+export type StartKeyedRefreshingStoreMessage<
+  TData extends StoreDataShape<TData>,
+  TKey extends StoreKey<TData> = StoreKey<TData>
+> = {
+  readonly [K in KeyedStoreKey<TData, TKey>]: {
+    readonly type: "startKeyedRefreshing";
+    readonly key: K;
+    readonly resourceKey: KeyedResourceEntryKey<TData, K>;
+  };
+}[KeyedStoreKey<TData, TKey>];
+
 /** Discriminated union of all typed store messages published to the broker channel. */
 export type StoreMessage<
   TData extends StoreDataShape<TData>,
@@ -105,9 +128,11 @@ export type StoreMessage<
   | ClearAllStoreMessage<TData>
   | StartLoadingStoreMessage<TData, TKey>
   | StopLoadingStoreMessage<TData, TKey>
+  | StartRefreshingStoreMessage<TData, TKey>
   | UpdateKeyedOneStoreMessage<TData, TKey>
   | ClearKeyedOneStoreMessage<TData, TKey>
-  | StartKeyedLoadingStoreMessage<TData, TKey>;
+  | StartKeyedLoadingStoreMessage<TData, TKey>
+  | StartKeyedRefreshingStoreMessage<TData, TKey>;
 
 /** Full store state captured at a point in time, keyed by slot name. Used by history and time travel. */
 export type StoreSnapshot<

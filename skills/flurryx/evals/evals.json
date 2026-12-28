@@ -1,0 +1,101 @@
+{
+  "skill": "flurryx",
+  "version": "1.4.0",
+  "evals": [
+    {
+      "id": "loader-swr-switch",
+      "prompt": "Create an Angular ProductFacade using flurryx to search products by query with 30s stale-while-revalidate caching, 5m TTL, and cancellation of stale requests without enabling experimentalDecorators.",
+      "expectedApis": ["Store", "createLoader", "httpErrorNormalizer"],
+      "forbiddenPatterns": ["@SkipIfCached", "@Loading", "any", "BehaviorSubject"],
+      "assertions": [
+        "Defines store via Store.for<ProductStoreConfig>().build()",
+        "Uses createLoader with cache: { staleTime, ttl } and strategy: 'switch'",
+        "Uses httpErrorNormalizer from 'flurryx/http'",
+        "Exposes loader.view signals rather than subscribing in components"
+      ]
+    },
+    {
+      "id": "keyed-loader-reactive-select",
+      "prompt": "Build a ProductDetailComponent and facade using flurryx keyed resources where productId is an Angular signal input() and updating one product does not re-render sibling detail cards.",
+      "expectedApis": ["KeyedResourceData", "createKeyedLoader", "selectKeyed"],
+      "forbiddenPatterns": ["any", "Record<string"],
+      "assertions": [
+        "Models slot with KeyedResourceData<string, Product>",
+        "Uses createKeyedLoader and loader.select(this.productId) or store.selectKeyed",
+        "Reads entity(), isLoading(), isRefreshing(), errors() from the keyed view"
+      ]
+    },
+    {
+      "id": "optimistic-update-rollback",
+      "prompt": "Add a createTask method to TasksFacade using flurryx that shows the new task immediately in the UI and automatically rolls back only TASKS if the HTTP POST fails, without undoing unrelated slots.",
+      "expectedApis": ["optimisticUpdate", "httpErrorNormalizer"],
+      "forbiddenPatterns": ["store.undo()", "any"],
+      "assertions": [
+        "Uses optimisticUpdate(store, 'TASKS', { optimistic, request, mapResponse })",
+        "Attaches deadLetterCommand for failure recovery",
+        "Does not use global store.undo() for rollback"
+      ]
+    },
+    {
+      "id": "optimistic-keyed-toggle",
+      "prompt": "Implement an inline toggleDone(taskId) mutation on a keyed TASK_DETAIL slot with optimistic UI feedback and per-entity rollback on error.",
+      "expectedApis": ["optimisticKeyedUpdate"],
+      "forbiddenPatterns": ["store.undo()", "any"],
+      "assertions": [
+        "Uses optimisticKeyedUpdate(store, 'TASK_DETAIL', taskId, ...)",
+        "Preserves sibling entities on rollback"
+      ]
+    },
+    {
+      "id": "ssr-scoped-store-registry",
+      "prompt": "Configure a component-scoped CheckoutStore in an Angular SSR app so clearing stores on logout never leaks across concurrent SSR requests.",
+      "expectedApis": ["Store", "provideStore", "STORE_REGISTRY", "provideStoreRegistry"],
+      "forbiddenPatterns": ["clearAllStores()", "any"],
+      "assertions": [
+        "Builds store with providedIn: null",
+        "Provides store with provideStore(CheckoutStore) and provideStoreRegistry()",
+        "Clears stores via inject(STORE_REGISTRY).clearAll() instead of global clearAllStores()"
+      ]
+    },
+    {
+      "id": "persistent-hydration-migration",
+      "prompt": "Create a SettingsStore persisted in localStorage with automatic hydration on reload, schema migration from v1 to v2, and bounded history/messages.",
+      "expectedApis": ["Store", "createLocalStorageStoreMessageChannel"],
+      "forbiddenPatterns": ["any"],
+      "assertions": [
+        "Uses createLocalStorageStoreMessageChannel with maxMessages",
+        "Configures maxHistory and hydrate: { version: 2, migrate }"
+      ]
+    },
+    {
+      "id": "multi-source-derive-from",
+      "prompt": "Create a DashboardStore whose FILTERED_TASKS slot reactively combines ProjectsStore.SELECTED_PROJECT and TasksStore.TASKS with initial sync enabled.",
+      "expectedApis": ["Store", "deriveFrom"],
+      "forbiddenPatterns": ["BehaviorSubject", "combineLatest", "any"],
+      "assertions": [
+        "Uses .deriveFrom([[ProjectsStore, 'SELECTED_PROJECT'], [TasksStore, 'TASKS']] as const, 'FILTERED_TASKS', { mapData, syncInitial: true })"
+      ]
+    },
+    {
+      "id": "devtools-redux-bridge",
+      "prompt": "Wire TasksStore to the Chrome Redux DevTools extension with automatic cleanup via DestroyRef.",
+      "expectedApis": ["connectReduxDevTools"],
+      "forbiddenPatterns": ["any"],
+      "assertions": [
+        "Imports connectReduxDevTools from '@flurryx/devtools'",
+        "Passes name and destroyRef: inject(DestroyRef)"
+      ]
+    },
+    {
+      "id": "review-antipatterns",
+      "prompt": "Review this Angular facade: @Loading('LIST', i => i.store) @SkipIfCached('LIST', i => i.store) load() { this.api.get().pipe(syncToStore(this.store, 'LIST')).subscribe(); }",
+      "expectedApis": ["SkipIfCached", "Loading", "createLoader"],
+      "forbiddenPatterns": [],
+      "assertions": [
+        "Flags @Loading placed above @SkipIfCached as an anti-pattern",
+        "Flags unhandled error on .subscribe() without error handler",
+        "Recommends createLoader for new code"
+      ]
+    }
+  ]
+}

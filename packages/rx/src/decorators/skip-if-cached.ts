@@ -66,6 +66,84 @@ function clearCacheEntry(
   getStoreKeyMap(store, key).delete(cacheKey);
 }
 
+function stableSerializeValue(
+  value: unknown,
+  seen: WeakSet<object>
+): string {
+  if (value === null) {
+    return "null";
+  }
+
+  switch (typeof value) {
+    case "undefined":
+      return "undefined";
+    case "boolean":
+    case "number":
+      return Object.is(value, -0) ? "-0" : String(value);
+    case "bigint":
+      return `${value.toString()}n`;
+    case "string":
+      return JSON.stringify(value);
+    case "symbol":
+      return `Symbol(${String(value.description ?? "")})`;
+    case "function":
+      return `Function(${value.name || "anonymous"})`;
+    case "object":
+      break;
+  }
+
+  const obj = value as object;
+  if (seen.has(obj)) {
+    return '"[Circular]"';
+  }
+  seen.add(obj);
+
+  try {
+    if (obj instanceof Date) {
+      return `Date(${obj.getTime()})`;
+    }
+
+    if (obj instanceof RegExp) {
+      return `RegExp(${obj.toString()})`;
+    }
+
+    if (obj instanceof Map) {
+      const entries = Array.from(obj.entries()).map(
+        ([k, v]) =>
+          `${stableSerializeValue(k, seen)}=>${stableSerializeValue(v, seen)}`
+      );
+      return `Map{${entries.join(",")}}`;
+    }
+
+    if (obj instanceof Set) {
+      const items = Array.from(obj.values()).map((v) =>
+        stableSerializeValue(v, seen)
+      );
+      return `Set{${items.join(",")}}`;
+    }
+
+    if (Array.isArray(obj)) {
+      return `[${obj.map((item) => stableSerializeValue(item, seen)).join(",")}]`;
+    }
+
+    const record = obj as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    const pairs = keys.map(
+      (key) => `${JSON.stringify(key)}:${stableSerializeValue(record[key], seen)}`
+    );
+    return `{${pairs.join(",")}}`;
+  } finally {
+    seen.delete(obj);
+  }
+}
+
+function serializeArgs(args: unknown[]): string {
+  if (args.length === 0) {
+    return "[]";
+  }
+  return stableSerializeValue(args, new WeakSet<object>());
+}
+
 function deriveResourceKey(args: unknown[]): KeyedResourceKey | undefined {
   const key = args[0];
   if (typeof key === "string" || typeof key === "number") {
@@ -190,9 +268,16 @@ function handleKeyedCache(
   context: CacheContext,
   timeoutMs: number,
   now: number,
-  returnObservable: boolean
+  returnObservable: boolean,
+  argsString: string
 ): CacheHitResult {
-  const { keyedData, resourceKey, keyedCacheEntry, runtimeCacheKey } = context;
+  const {
+    keyedData,
+    resourceKey,
+    keyedCacheEntry,
+    nonKeyedCacheEntry,
+    runtimeCacheKey,
+  } = context;
 
   if (!keyedData || resourceKey === undefined) {
     return { hit: false };
@@ -208,9 +293,19 @@ function handleKeyedCache(
   const entity = typed.entities[resourceKey];
   const loading = typed.isLoading[resourceKey] === true;
 
-  const expired = isExpired(keyedCacheEntry?.timestamp, timeoutMs, now);
+  // On the very first fetch for a keyed slot, state.data may still be undefined
+  // when the cache entry is written, so it lands under "__single__". Match that
+  // entry by argsString so the first keyed item still respects TTL expiration.
+  const effectiveEntry =
+    keyedCacheEntry ??
+    (nonKeyedCacheEntry?.args === argsString ? nonKeyedCacheEntry : undefined);
+
+  const expired = isExpired(effectiveEntry?.timestamp, timeoutMs, now);
   if (expired) {
     clearCacheEntry(store, storeKey, runtimeCacheKey);
+    if (!keyedCacheEntry && nonKeyedCacheEntry?.args === argsString) {
+      clearCacheEntry(store, storeKey, "__single__");
+    }
   }
 
   if (!expired && status === "Success" && entity !== undefined) {
@@ -221,8 +316,8 @@ function handleKeyedCache(
   }
 
   if (returnObservable) {
-    if (keyedCacheEntry?.inflight$) {
-      return { hit: true, value: keyedCacheEntry.inflight$ };
+    if (effectiveEntry?.inflight$) {
+      return { hit: true, value: effectiveEntry.inflight$ };
     }
   } else if (loading) {
     return { hit: true };
@@ -382,7 +477,7 @@ export function SkipIfCached<TTarget, TKey extends StoreEnum>(
       }
       const { store, storeSignal, currentState } = storeContext;
 
-      const argsString = JSON.stringify(args);
+      const argsString = serializeArgs(args);
       const now = Date.now();
       const cacheContext = getCacheContext(
         store,
@@ -403,7 +498,8 @@ export function SkipIfCached<TTarget, TKey extends StoreEnum>(
           cacheContext,
           timeoutMs,
           now,
-          returnObservable
+          returnObservable,
+          argsString
         );
       } else {
         cacheHit = handleNonKeyedCache(
@@ -423,8 +519,16 @@ export function SkipIfCached<TTarget, TKey extends StoreEnum>(
 
       const result = originalMethod.apply(this, args);
 
+      // Re-evaluate cache key in case originalMethod synchronously initialized keyed data
+      const postState = storeSignal();
+      const resolvedCacheKey =
+        isKeyedResourceData(postState?.data) &&
+        deriveResourceKey(args) !== undefined
+          ? argsString
+          : cacheContext.runtimeCacheKey;
+
       if (!returnObservable) {
-        setCacheEntry(store, storeKey, cacheContext.runtimeCacheKey, {
+        setCacheEntry(store, storeKey, resolvedCacheKey, {
           timestamp: now,
           args: argsString,
         });
@@ -435,11 +539,11 @@ export function SkipIfCached<TTarget, TKey extends StoreEnum>(
         result as Observable<unknown>,
         store,
         storeKey,
-        cacheContext.runtimeCacheKey,
+        resolvedCacheKey,
         argsString
       );
 
-      setCacheEntry(store, storeKey, cacheContext.runtimeCacheKey, {
+      setCacheEntry(store, storeKey, resolvedCacheKey, {
         timestamp: now,
         args: argsString,
         inflight$,

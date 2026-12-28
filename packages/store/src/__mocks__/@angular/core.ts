@@ -30,11 +30,32 @@ export function computed<T>(fn: () => T): Signal<T> {
   return (() => fn()) as Signal<T>;
 }
 
+export class DestroyRef {
+  private readonly callbacks: Array<() => void> = [];
+
+  onDestroy(fn: () => void): () => void {
+    this.callbacks.push(fn);
+    return () => {
+      const idx = this.callbacks.indexOf(fn);
+      if (idx > -1) {
+        this.callbacks.splice(idx, 1);
+      }
+    };
+  }
+
+  destroy(): void {
+    for (const cb of [...this.callbacks]) {
+      cb();
+    }
+    this.callbacks.length = 0;
+  }
+}
+
 export class InjectionToken<T> {
   constructor(
     public readonly description: string,
     public readonly options?: {
-      providedIn: string;
+      providedIn?: string | null;
       factory: () => T;
     }
   ) {}
@@ -44,18 +65,29 @@ export class InjectionToken<T> {
 // Minimal DI container for testing
 // ---------------------------------------------------------------------------
 
-const _providers = new Map<InjectionToken<unknown>, unknown>();
+const _providers = new Map<unknown, unknown>();
 
-export function inject<T>(token: InjectionToken<T>): T {
-  if (_providers.has(token as InjectionToken<unknown>)) {
-    return _providers.get(token as InjectionToken<unknown>) as T;
+export function inject<T>(
+  token: InjectionToken<T> | (abstract new (...args: never[]) => T),
+  options?: { optional?: boolean }
+): T {
+  if (_providers.has(token)) {
+    return _providers.get(token) as T;
   }
-  if (token.options?.factory) {
+  if (token instanceof InjectionToken && token.options?.factory) {
     const instance = token.options.factory();
-    _providers.set(token as InjectionToken<unknown>, instance);
+    _providers.set(token, instance);
     return instance;
   }
-  throw new Error(`NullInjectorError: No provider for ${token.description}`);
+  if (options?.optional) {
+    return null as T;
+  }
+  const desc = token instanceof InjectionToken ? token.description : String(token);
+  throw new Error(`NullInjectorError: No provider for ${desc}`);
+}
+
+export function _setProvider<T>(token: unknown, value: T): void {
+  _providers.set(token, value);
 }
 
 export function _resetProviders(): void {

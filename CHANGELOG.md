@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-12-28
+
+### Added
+
+- **Functional loaders with SWR & concurrency control (`@flurryx/rx`)** — `createLoader` and `createKeyedLoader` replace `@SkipIfCached` + `@Loading` without `experimentalDecorators`, adding `strategy: 'switch' | 'exhaust' | 'merge'` (default `'switch'`), `cache: { staleTime, ttl }`, `refresh()`, `cancel()`, `invalidate()`, and safe error swallowing.
+- **Stale-While-Revalidate (`isRefreshing`)** — `ResourceState.isRefreshing`, `KeyedResourceData.isRefreshing`, `isAnyKeyRefreshing()`, `store.startRefreshing()`, and `store.startKeyedRefreshing()` keep existing data visible during background revalidation.
+- **Fine-grained signal selectors (`@flurryx/store`)** — `selectResource` / `store.select(key)` and `selectKeyed` / `store.selectKeyed(key, idOrSignal)` expose reactive computed views with per-entity isolation.
+- **Optimistic updates with automatic isolated rollback (`@flurryx/rx`)** — `optimisticUpdate` and `optimisticKeyedUpdate` apply immediate UI mutations and roll back only the target slot or keyed entity on failure without disturbing concurrent edits.
+- **Persistent hydration & migrations (`@flurryx/store`)** — `hydrate: true | { version, migrate }` restores state and undo/redo history from persistent channels on boot without duplicating messages.
+- **Multi-source derivation & initial sync (`@flurryx/store`)** — `deriveFrom` / `.deriveFrom()`, `syncInitial` on `mirrorKey` / `deriveKey` / `collectKeyed`, and automatic `DestroyRef` cleanup.
+- **SSR-safe registry & DI scoping (`@flurryx/store`)** — `StoreRegistry`, `STORE_REGISTRY`, `provideStoreRegistry()`, `isolateRegistry`, `providedIn` on `.build()`, and `provideStore(token)`.
+- **New `@flurryx/devtools` package** — `createStoreDevtools`, `diffSnapshots`, `exportSession` / `parseDevtoolsSession`, `formatDeadLetterDisplay`, and 1-line `connectReduxDevTools(store)` bridge.
+- **Skill eval suite (`skills/flurryx/evals`)** — automated API grounding, dataset validation, and TypeScript compilation evals for `skills/flurryx/SKILL.md`.
+
+### Performance
+
+- **Structural sharing for snapshots** — unchanged slots share immutable snapshot references in O(1) instead of deep-cloning every slot on every write.
+- **Fast-path deep cloning & deduplicated replay clones** — cut redundant deep-clones per mutation from ~10× down to 1–2×, with plain-object/array fast paths in `cloneValue`.
+- **O(1) in-memory channel & bounded history/messages** — `Map`-backed in-memory channel, O(1) `messages()` fast path, and `maxHistory` / `maxMessages` bounds.
+- **Compact storage serialization & caching** — native JSON serialization (~60% smaller, backward-compatible with legacy payloads), raw-string parse cache, and O(log M) exponential quota eviction.
+- **`WeakRef` store tracking** — prevents memory leaks for short-lived/scoped stores.
+
+### Fixed
+
+- Strict payload/key typing on `syncToStore`, `syncToKeyedStore`, `updateKeyedOne`, `clearKeyedOne`, `startKeyedLoading`, and automatic `TEntity` inference on `.mirrorKeyed()`.
+- `completeOnFirstEmission` default in `syncToStore` and `syncToKeyedStore` now remains `true` when passing other options.
+- `@SkipIfCached` now properly expires the first-loaded keyed item after `timeoutMs` and uses canonical, circular-safe argument serialization.
+
 ## [1.0.1] — 2026-04-08
 
 ### Added

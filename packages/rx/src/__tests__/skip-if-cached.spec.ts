@@ -6,7 +6,7 @@ vi.mock('@angular/core', async () => {
 });
 
 import { BaseStore } from '@flurryx/store';
-import type { ResourceState } from '@flurryx/core';
+import type { KeyedResourceData, ResourceState } from '@flurryx/core';
 import { SkipIfCached } from '../decorators/skip-if-cached';
 
 enum TestEnum {
@@ -226,5 +226,112 @@ describe('SkipIfCached', () => {
     // Different args - should re-execute
     facade.loadData('b');
     expect(methodFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('should expire the very first keyed item after timeoutMs even when slot started empty', () => {
+    vi.useFakeTimers();
+    try {
+      enum KeyedEnum {
+        ITEMS = 'ITEMS',
+      }
+      interface KeyedData {
+        [KeyedEnum.ITEMS]: ResourceState<KeyedResourceData<string, { id: string }>>;
+      }
+      class KeyedStore extends BaseStore<typeof KeyedEnum, KeyedData> {
+        constructor() {
+          super(KeyedEnum);
+        }
+      }
+
+      const keyedStore = new KeyedStore();
+      const fetchFn = vi.fn();
+
+      class KeyedFacade {
+        store = keyedStore;
+
+        @SkipIfCached(KeyedEnum.ITEMS, (i: KeyedFacade) => i.store, false, 1000)
+        loadItem(id: string) {
+          fetchFn(id);
+          // Simulate async completion after initial call when state.data was undefined
+          queueMicrotask(() => {
+            keyedStore.updateKeyedOne(KeyedEnum.ITEMS, id, { id });
+          });
+        }
+      }
+
+      const facade = new KeyedFacade();
+
+      // First call while state.data is undefined
+      facade.loadItem('a');
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+
+      // Flush async response
+      keyedStore.updateKeyedOne(KeyedEnum.ITEMS, 'a', { id: 'a' });
+
+      // Within TTL -> cache hit
+      vi.advanceTimersByTime(500);
+      facade.loadItem('a');
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+
+      // Past TTL -> cache miss (must re-fetch!)
+      vi.advanceTimersByTime(600);
+      facade.loadItem('a');
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('should handle object key order and circular arguments safely', () => {
+    const methodFn = vi.fn();
+
+    class TestFacade {
+      store = store;
+
+      @SkipIfCached(TestEnum.DATA, (i: TestFacade) => i.store)
+      loadWithFilter(filter: Record<string, unknown>) {
+        methodFn(filter);
+      }
+    }
+
+    const facade = new TestFacade();
+    facade.loadWithFilter({ a: 1, b: 2 });
+    store.update(TestEnum.DATA, { data: 'ok', status: 'Success' });
+
+    // Equivalent object with different key order -> cache hit
+    facade.loadWithFilter({ b: 2, a: 1 });
+    expect(methodFn).toHaveBeenCalledTimes(1);
+
+    // Circular object should not throw
+    const circular: Record<string, unknown> = { name: 'loop' };
+    circular['self'] = circular;
+    expect(() => facade.loadWithFilter(circular)).not.toThrow();
+    expect(methodFn).toHaveBeenCalledTimes(2);
+
+    // Rich JS argument types (Date, RegExp, Map, Set, BigInt, null, undefined, Symbol, Function)
+    const richArg = {
+      at: new Date('2026-01-01T00:00:00.000Z'),
+      pattern: /abc/gi,
+      map: new Map([['k', 1]]),
+      set: new Set(['x']),
+      big: 10n,
+      nil: null,
+      undef: undefined,
+      sym: Symbol('tag'),
+      fn: () => {},
+      arr: [1, -0],
+    };
+    facade.loadWithFilter(richArg);
+    expect(methodFn).toHaveBeenCalledTimes(3);
+
+    // Same rich argument values -> cache hit
+    store.update(TestEnum.DATA, { data: 'ok', status: 'Success' });
+    facade.loadWithFilter({
+      ...richArg,
+      at: new Date('2026-01-01T00:00:00.000Z'),
+      map: new Map([['k', 1]]),
+      set: new Set(['x']),
+    });
+    expect(methodFn).toHaveBeenCalledTimes(3);
   });
 });

@@ -405,6 +405,7 @@ describe("LazyStore", () => {
       const store = new LazyStore<TestData>();
 
       store.update("items", { data: ["plain"] });
+      // @ts-expect-error Testing runtime fallback on non-keyed slot
       expect(() => store.clearKeyedOne("items", "key1")).not.toThrow();
 
       expect(store.get("items")().data).toEqual(["plain"]);
@@ -451,6 +452,7 @@ describe("LazyStore", () => {
     it("startKeyedLoading should fall back to startLoading if no keyed data", () => {
       const store = new LazyStore<TestData>();
 
+      // @ts-expect-error Testing runtime fallback on non-keyed slot
       store.startKeyedLoading("items", "key1");
 
       const state = store.get("items")();

@@ -1,11 +1,13 @@
-import { InjectionToken, inject } from "@angular/core";
+import { DestroyRef, InjectionToken, inject } from "@angular/core";
 import { BaseStore } from "./base-store";
 import { DynamicStore } from "./dynamic-store";
 import { LazyStore } from "./lazy-store";
+import { deriveFrom, type DeriveSourceTuple } from "./derive-from";
 import { deriveKey, type DeriveOptions } from "./derive-key";
 import { mirrorKey } from "./mirror-key";
 import { collectKeyed } from "./collect-keyed";
 import { resource } from "./resource";
+import { STORE_REGISTRY } from "./store-registry";
 import type { ResourceState, KeyedResourceKey } from "@flurryx/core";
 import type {
   StoreConfig,
@@ -14,12 +16,118 @@ import type {
   InferData,
   ConfigToData,
   IStore,
+  StoreBuildOptions,
   StoreOptions,
   StoreDataShape,
   StoreKey,
+  StoreResourceValue,
 } from "./types";
 
 type AnyStoreData = Record<string, ResourceState<unknown>>;
+
+/** Token-based source tuple accepted by builder `.deriveFrom(...)`. */
+export type BuilderDeriveSourceTuple = readonly [
+  source: InjectionToken<unknown>,
+  key: string
+];
+
+/** Extracts `data | undefined` tuple types from builder `.deriveFrom(...)` token sources. */
+export type BuilderDeriveSourceDataTuple<
+  TSources extends readonly BuilderDeriveSourceTuple[]
+> = {
+  [I in keyof TSources]: TSources[I] extends readonly [
+    InjectionToken<IStore<infer TData>>,
+    infer TKey
+  ]
+    ? TData extends StoreDataShape<TData>
+      ? TKey extends StoreKey<TData>
+        ? StoreResourceValue<TData, TKey> | undefined
+        : never
+      : never
+    : never;
+};
+
+/** Extracts `ResourceState` tuple types from builder `.deriveFrom(...)` token sources. */
+export type BuilderDeriveSourceStateTuple<
+  TSources extends readonly BuilderDeriveSourceTuple[]
+> = {
+  [I in keyof TSources]: TSources[I] extends readonly [
+    InjectionToken<IStore<infer TData>>,
+    infer TKey
+  ]
+    ? TData extends StoreDataShape<TData>
+      ? TKey extends StoreKey<TData>
+        ? TData[TKey]
+        : never
+      : never
+    : never;
+};
+
+export interface BuilderDeriveFromOptions<
+  TSources extends readonly BuilderDeriveSourceTuple[],
+  TTargetValue
+> {
+  readonly mapData: (
+    values: BuilderDeriveSourceDataTuple<TSources>,
+    states: BuilderDeriveSourceStateTuple<TSources>
+  ) => TTargetValue;
+  readonly syncInitial?: boolean;
+}
+
+const storeFactories = new WeakMap<InjectionToken<unknown>, () => unknown>();
+
+/**
+ * Creates an Angular provider for a store token built with `Store.for<Config>().build(...)`.
+ *
+ * Particularly useful when scoping a store to a specific component or route
+ * (`build({ providedIn: null })`).
+ */
+export function provideStore<T>(token: InjectionToken<T>) {
+  const factory = storeFactories.get(token as InjectionToken<unknown>);
+  if (!factory) {
+    throw new Error(
+      `provideStore: token "${token.toString()}" was not created by flurryx Store builder`
+    );
+  }
+  return {
+    provide: token,
+    useFactory: factory as () => T,
+  };
+}
+
+function resolveOptionalDestroyRef():
+  | { onDestroy: (fn: () => void) => void }
+  | undefined {
+  try {
+    return inject(DestroyRef, { optional: true }) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveStoreRuntimeOptions<TData extends StoreDataShape<TData>>(
+  options?: StoreBuildOptions<TData>
+): StoreOptions<TData> | undefined {
+  if (options?.registry) {
+    return options;
+  }
+
+  let diRegistry: StoreOptions<TData>["registry"];
+  try {
+    diRegistry = inject(STORE_REGISTRY, { optional: true }) ?? undefined;
+  } catch {
+    diRegistry = undefined;
+  }
+
+  if (!diRegistry && !options) {
+    return undefined;
+  }
+
+  return {
+    ...options,
+    registry: diRegistry,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Mirror definition — accumulated by builders, wired up in build() factory
@@ -29,11 +137,13 @@ interface MirrorDef {
   readonly sourceToken: InjectionToken<unknown>;
   readonly sourceKey: string;
   readonly targetKey: string;
+  readonly syncInitial?: boolean;
 }
 
 function wireMirrors<TData extends StoreDataShape<TData>>(
   store: IStore<TData>,
-  mirrors: readonly MirrorDef[]
+  mirrors: readonly MirrorDef[],
+  destroyRef?: { onDestroy: (fn: () => void) => void }
 ): void {
   for (const def of mirrors) {
     const sourceStore = inject(def.sourceToken) as IStore<AnyStoreData>;
@@ -41,7 +151,8 @@ function wireMirrors<TData extends StoreDataShape<TData>>(
       sourceStore,
       def.sourceKey as StoreKey<AnyStoreData>,
       store,
-      def.targetKey as StoreKey<TData>
+      def.targetKey as StoreKey<TData>,
+      { syncInitial: def.syncInitial, destroyRef }
     );
   }
 }
@@ -55,6 +166,7 @@ interface MirrorKeyedDef {
   readonly sourceKey: string;
   readonly targetKey: string;
   readonly extractId: (data: unknown) => KeyedResourceKey | undefined;
+  readonly syncInitial?: boolean;
 }
 
 interface DeriveDef {
@@ -62,11 +174,23 @@ interface DeriveDef {
   readonly sourceKey: string;
   readonly targetKey: string;
   readonly mapData: (data: unknown, state: ResourceState<unknown>) => unknown;
+  readonly syncInitial?: boolean;
+}
+
+interface DeriveFromDef {
+  readonly sources: readonly BuilderDeriveSourceTuple[];
+  readonly targetKey: string;
+  readonly mapData: (
+    values: readonly unknown[],
+    states: readonly ResourceState<unknown>[]
+  ) => unknown;
+  readonly syncInitial?: boolean;
 }
 
 function wireMirrorKeyed<TData extends StoreDataShape<TData>>(
   store: IStore<TData>,
-  defs: readonly MirrorKeyedDef[]
+  defs: readonly MirrorKeyedDef[],
+  destroyRef?: { onDestroy: (fn: () => void) => void }
 ): void {
   for (const def of defs) {
     const sourceStore = inject(def.sourceToken) as IStore<AnyStoreData>;
@@ -77,6 +201,8 @@ function wireMirrorKeyed<TData extends StoreDataShape<TData>>(
       def.targetKey as StoreKey<TData>,
       {
         extractId: def.extractId,
+        syncInitial: def.syncInitial,
+        destroyRef,
       }
     );
   }
@@ -84,7 +210,8 @@ function wireMirrorKeyed<TData extends StoreDataShape<TData>>(
 
 function wireDerives<TData extends StoreDataShape<TData>>(
   store: IStore<TData>,
-  defs: readonly DeriveDef[]
+  defs: readonly DeriveDef[],
+  destroyRef?: { onDestroy: (fn: () => void) => void }
 ): void {
   for (const def of defs) {
     const sourceStore = inject(def.sourceToken) as IStore<AnyStoreData>;
@@ -101,20 +228,52 @@ function wireDerives<TData extends StoreDataShape<TData>>(
       {
         mapData: (data, state) =>
           def.mapData(data, state as ResourceState<unknown>) as TargetValue,
+        syncInitial: def.syncInitial,
+        destroyRef,
       }
     );
+  }
+}
+
+function wireDeriveFroms<TData extends StoreDataShape<TData>>(
+  store: IStore<TData>,
+  defs: readonly DeriveFromDef[],
+  destroyRef?: { onDestroy: (fn: () => void) => void }
+): void {
+  for (const def of defs) {
+    const resolvedSources = def.sources.map(([sourceToken, key]) => [
+      inject(sourceToken) as IStore<AnyStoreData>,
+      key,
+    ]) as unknown as readonly DeriveSourceTuple[];
+
+    const targetKey = def.targetKey as StoreKey<TData>;
+    type TargetValue = TData[typeof targetKey] extends ResourceState<infer TValue>
+      ? TValue
+      : never;
+
+    deriveFrom(resolvedSources, store, targetKey, {
+      mapData: (values, states) =>
+        def.mapData(
+          values as unknown as readonly unknown[],
+          states as unknown as readonly ResourceState<unknown>[]
+        ) as TargetValue,
+      syncInitial: def.syncInitial,
+      destroyRef,
+    });
   }
 }
 
 interface SelfMirrorDef {
   readonly sourceKey: string;
   readonly targetKey: string;
+  readonly syncInitial?: boolean;
 }
 
 interface SelfDeriveDef {
   readonly sourceKey: string;
   readonly targetKey: string;
   readonly mapData: (data: unknown, state: ResourceState<unknown>) => unknown;
+  readonly syncInitial?: boolean;
 }
 
 const MIRROR_SELF_SAME_KEY_ERROR =
@@ -122,7 +281,8 @@ const MIRROR_SELF_SAME_KEY_ERROR =
 
 function wireSelfMirrors<TData extends StoreDataShape<TData>>(
   store: IStore<TData>,
-  defs: readonly SelfMirrorDef[]
+  defs: readonly SelfMirrorDef[],
+  destroyRef?: { onDestroy: (fn: () => void) => void }
 ): void {
   for (const def of defs) {
     if (def.sourceKey === def.targetKey) {
@@ -133,14 +293,16 @@ function wireSelfMirrors<TData extends StoreDataShape<TData>>(
       store,
       def.sourceKey as StoreKey<TData>,
       store,
-      def.targetKey as StoreKey<TData>
+      def.targetKey as StoreKey<TData>,
+      { syncInitial: def.syncInitial, destroyRef }
     );
   }
 }
 
 function wireSelfDerives<TData extends StoreDataShape<TData>>(
   store: IStore<TData>,
-  defs: readonly SelfDeriveDef[]
+  defs: readonly SelfDeriveDef[],
+  destroyRef?: { onDestroy: (fn: () => void) => void }
 ): void {
   for (const def of defs) {
     if (def.sourceKey === def.targetKey) {
@@ -160,6 +322,8 @@ function wireSelfDerives<TData extends StoreDataShape<TData>>(
       {
         mapData: (data, state) =>
           def.mapData(data, state as ResourceState<unknown>) as TargetValue,
+        syncInitial: def.syncInitial,
+        destroyRef,
       }
     );
   }
@@ -291,21 +455,41 @@ interface StoreBuilder<TAccum extends StoreConfig> {
    * @param options - Must include `extractId` to derive the entity's key from its data.
    * @param targetKey - The keyed slot on this store. Defaults to `sourceKey`.
    */
-  mirrorKeyed<TSourceData extends StoreDataShape<TSourceData>, TEntity>(
+  mirrorKeyed<
+    TSourceData extends StoreDataShape<TSourceData>,
+    TSourceKey extends StoreKey<TSourceData>,
+    TEntity = StoreResourceValue<TSourceData, TSourceKey>
+  >(
     source: InjectionToken<IStore<TSourceData>>,
-    sourceKey: StoreKey<TSourceData>,
+    sourceKey: TSourceKey,
     options: {
       extractId: (data: TEntity | undefined) => KeyedResourceKey | undefined;
+      syncInitial?: boolean;
     },
     targetKey?: StoreKey<TAccum>
   ): StoreBuilder<TAccum>;
 
+  /** Derive a target slot from multiple source store slots. */
+  deriveFrom<
+    const TSources extends readonly BuilderDeriveSourceTuple[],
+    TTargetKey extends StoreKey<TAccum>
+  >(
+    sources: TSources,
+    targetKey: TTargetKey,
+    options: BuilderDeriveFromOptions<
+      TSources,
+      InferData<TAccum>[TTargetKey] extends ResourceState<infer TValue>
+        ? TValue
+        : never
+    >
+  ): StoreBuilder<TAccum>;
+
   /**
-   * Finalize the builder and create an `InjectionToken` (`providedIn: 'root'`).
+   * Finalize the builder and create an `InjectionToken` (`providedIn: 'root'` by default).
    * All mirrors are wired up automatically when Angular creates the store.
    */
   build(
-    options?: StoreOptions<InferData<TAccum>>
+    options?: StoreBuildOptions<InferData<TAccum>>
   ): InjectionToken<BaseStore<InferEnum<TAccum>, InferData<TAccum>>>;
 }
 
@@ -315,7 +499,8 @@ function createBuilder<TAccum extends StoreConfig>(
   mirrorKeyedDefs: readonly MirrorKeyedDef[] = [],
   selfMirrors: readonly SelfMirrorDef[] = [],
   derives: readonly DeriveDef[] = [],
-  selfDerives: readonly SelfDeriveDef[] = []
+  selfDerives: readonly SelfDeriveDef[] = [],
+  deriveFroms: readonly DeriveFromDef[] = []
 ): StoreBuilder<TAccum> {
   return {
     resource<TKey extends string>(key: TKey): AsStep<TAccum, TKey> {
@@ -331,7 +516,8 @@ function createBuilder<TAccum extends StoreConfig>(
             mirrorKeyedDefs,
             selfMirrors,
             derives,
-            selfDerives
+            selfDerives,
+            deriveFroms
           );
         },
       };
@@ -348,7 +534,8 @@ function createBuilder<TAccum extends StoreConfig>(
         mirrorKeyedDefs,
         selfMirrors,
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     mirrorSelf(sourceKey, targetKey) {
@@ -362,7 +549,8 @@ function createBuilder<TAccum extends StoreConfig>(
         mirrorKeyedDefs,
         [...selfMirrors, def],
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     derive(source, sourceKey, targetKeyOrOptions, maybeOptions?) {
@@ -381,6 +569,7 @@ function createBuilder<TAccum extends StoreConfig>(
           data: unknown,
           state: ResourceState<unknown>
         ) => unknown,
+        syncInitial: options.syncInitial,
       };
 
       return createBuilder(
@@ -389,7 +578,8 @@ function createBuilder<TAccum extends StoreConfig>(
         mirrorKeyedDefs,
         selfMirrors,
         [...derives, def],
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     deriveSelf(sourceKey, targetKey, options) {
@@ -400,6 +590,7 @@ function createBuilder<TAccum extends StoreConfig>(
           data: unknown,
           state: ResourceState<unknown>
         ) => unknown,
+        syncInitial: options.syncInitial,
       };
 
       return createBuilder(
@@ -408,7 +599,8 @@ function createBuilder<TAccum extends StoreConfig>(
         mirrorKeyedDefs,
         selfMirrors,
         derives,
-        [...selfDerives, def]
+        [...selfDerives, def],
+        deriveFroms
       );
     },
     mirrorKeyed(source, sourceKey, options, targetKey?) {
@@ -419,6 +611,7 @@ function createBuilder<TAccum extends StoreConfig>(
         extractId: options.extractId as (
           data: unknown
         ) => KeyedResourceKey | undefined,
+        syncInitial: options.syncInitial,
       };
       return createBuilder(
         accum,
@@ -426,24 +619,53 @@ function createBuilder<TAccum extends StoreConfig>(
         [...mirrorKeyedDefs, def],
         selfMirrors,
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
-    build(options?: StoreOptions<InferData<TAccum>>) {
-      return new InjectionToken<
+    deriveFrom(sources, targetKey, options) {
+      const def: DeriveFromDef = {
+        sources,
+        targetKey,
+        mapData: options.mapData as (
+          values: readonly unknown[],
+          states: readonly ResourceState<unknown>[]
+        ) => unknown,
+        syncInitial: options.syncInitial,
+      };
+      return createBuilder(
+        accum,
+        mirrors,
+        mirrorKeyedDefs,
+        selfMirrors,
+        derives,
+        selfDerives,
+        [...deriveFroms, def]
+      );
+    },
+    build(options?: StoreBuildOptions<InferData<TAccum>>) {
+      const factory = () => {
+        const runtimeOptions = resolveStoreRuntimeOptions(options);
+        const destroyRef = resolveOptionalDestroyRef();
+        const store = new DynamicStore(accum, runtimeOptions) as IStore<InferData<TAccum>>;
+        wireMirrors(store, mirrors, destroyRef);
+        wireMirrorKeyed(store, mirrorKeyedDefs, destroyRef);
+        wireSelfMirrors(store, selfMirrors, destroyRef);
+        wireDerives(store, derives, destroyRef);
+        wireSelfDerives(store, selfDerives, destroyRef);
+        wireDeriveFroms(store, deriveFroms, destroyRef);
+        return store as BaseStore<InferEnum<TAccum>, InferData<TAccum>>;
+      };
+      const providedIn =
+        options && "providedIn" in options ? options.providedIn : "root";
+      const token = new InjectionToken<
         BaseStore<InferEnum<TAccum>, InferData<TAccum>>
       >("FlurryxStore", {
-        providedIn: "root",
-        factory: () => {
-          const store = new DynamicStore(accum, options) as IStore<InferData<TAccum>>;
-          wireMirrors(store, mirrors);
-          wireMirrorKeyed(store, mirrorKeyedDefs);
-          wireSelfMirrors(store, selfMirrors);
-          wireDerives(store, derives);
-          wireSelfDerives(store, selfDerives);
-          return store as BaseStore<InferEnum<TAccum>, InferData<TAccum>>;
-        },
+        providedIn,
+        factory,
       });
+      storeFactories.set(token as InjectionToken<unknown>, factory);
+      return token;
     },
   };
 }
@@ -557,22 +779,41 @@ type ConstrainedBuilder<
        * @param options - Must include `extractId` to derive the entity's key from its data.
        * @param targetKey - The keyed slot on this store. Defaults to `sourceKey`.
        */
-      mirrorKeyed<TSourceData extends StoreDataShape<TSourceData>, TEntity>(
+      mirrorKeyed<
+        TSourceData extends StoreDataShape<TSourceData>,
+        TSourceKey extends StoreKey<TSourceData>,
+        TEntity = StoreResourceValue<TSourceData, TSourceKey>
+      >(
         source: InjectionToken<IStore<TSourceData>>,
-        sourceKey: StoreKey<TSourceData>,
+        sourceKey: TSourceKey,
         options: {
           extractId: (
             data: TEntity | undefined
           ) => KeyedResourceKey | undefined;
+          syncInitial?: boolean;
         },
         targetKey?: StoreKey<TAccum>
       ): ConstrainedBuilder<TEnum, TAccum>;
+      /** Derive a target slot from multiple source store slots. */
+      deriveFrom<
+        const TSources extends readonly BuilderDeriveSourceTuple[],
+        TTargetKey extends StoreKey<TAccum>
+      >(
+        sources: TSources,
+        targetKey: TTargetKey,
+        options: BuilderDeriveFromOptions<
+          TSources,
+          InferData<TAccum>[TTargetKey] extends ResourceState<infer TValue>
+            ? TValue
+            : never
+        >
+      ): ConstrainedBuilder<TEnum, TAccum>;
       /**
-       * Finalize the builder and create an `InjectionToken` (`providedIn: 'root'`).
+       * Finalize the builder and create an `InjectionToken` (`providedIn: 'root'` by default).
        * Available only after all enum keys have been defined.
        */
       build(
-        options?: StoreOptions<InferData<TAccum>>
+        options?: StoreBuildOptions<InferData<TAccum>>
       ): InjectionToken<BaseStore<InferEnum<TAccum>, InferData<TAccum>>>;
     }
   : {
@@ -592,7 +833,8 @@ function createConstrainedBuilder<
   mirrorKeyedDefs: readonly MirrorKeyedDef[] = [],
   selfMirrors: readonly SelfMirrorDef[] = [],
   derives: readonly DeriveDef[] = [],
-  selfDerives: readonly SelfDeriveDef[] = []
+  selfDerives: readonly SelfDeriveDef[] = [],
+  deriveFroms: readonly DeriveFromDef[] = []
 ): ConstrainedBuilder<TEnum, TAccum> {
   return {
     resource<TKey extends string>(
@@ -614,7 +856,8 @@ function createConstrainedBuilder<
             mirrorKeyedDefs,
             selfMirrors,
             derives,
-            selfDerives
+            selfDerives,
+            deriveFroms
           );
         },
       };
@@ -636,7 +879,8 @@ function createConstrainedBuilder<
         mirrorKeyedDefs,
         selfMirrors,
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     mirrorSelf(sourceKey: string, targetKey: string) {
@@ -651,7 +895,8 @@ function createConstrainedBuilder<
         mirrorKeyedDefs,
         [...selfMirrors, def],
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     derive(source, sourceKey, targetKeyOrOptions, maybeOptions?) {
@@ -670,6 +915,7 @@ function createConstrainedBuilder<
           data: unknown,
           state: ResourceState<unknown>
         ) => unknown,
+        syncInitial: options.syncInitial,
       };
 
       return createConstrainedBuilder(
@@ -679,7 +925,8 @@ function createConstrainedBuilder<
         mirrorKeyedDefs,
         selfMirrors,
         [...derives, def],
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     deriveSelf(sourceKey: string, targetKey: string, options) {
@@ -690,6 +937,7 @@ function createConstrainedBuilder<
           data: unknown,
           state: ResourceState<unknown>
         ) => unknown,
+        syncInitial: options.syncInitial,
       };
 
       return createConstrainedBuilder(
@@ -699,7 +947,8 @@ function createConstrainedBuilder<
         mirrorKeyedDefs,
         selfMirrors,
         derives,
-        [...selfDerives, def]
+        [...selfDerives, def],
+        deriveFroms
       );
     },
     mirrorKeyed(
@@ -707,6 +956,7 @@ function createConstrainedBuilder<
       sourceKey: string,
       options: {
         extractId: (data: unknown) => KeyedResourceKey | undefined;
+        syncInitial?: boolean;
       },
       targetKey?: string
     ) {
@@ -715,6 +965,7 @@ function createConstrainedBuilder<
         sourceKey,
         targetKey: targetKey ?? sourceKey,
         extractId: options.extractId,
+        syncInitial: options.syncInitial,
       };
       return createConstrainedBuilder(
         _enumObj,
@@ -723,24 +974,58 @@ function createConstrainedBuilder<
         [...mirrorKeyedDefs, def],
         selfMirrors,
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
-    build(options?: StoreOptions<InferData<TAccum>>) {
-      return new InjectionToken<
+    deriveFrom(
+      sources: readonly BuilderDeriveSourceTuple[],
+      targetKey: string,
+      options: BuilderDeriveFromOptions<readonly BuilderDeriveSourceTuple[], unknown>
+    ) {
+      const def: DeriveFromDef = {
+        sources,
+        targetKey,
+        mapData: options.mapData as (
+          values: readonly unknown[],
+          states: readonly ResourceState<unknown>[]
+        ) => unknown,
+        syncInitial: options.syncInitial,
+      };
+      return createConstrainedBuilder(
+        _enumObj,
+        accum,
+        mirrors,
+        mirrorKeyedDefs,
+        selfMirrors,
+        derives,
+        selfDerives,
+        [...deriveFroms, def]
+      );
+    },
+    build(options?: StoreBuildOptions<InferData<TAccum>>) {
+      const factory = () => {
+        const runtimeOptions = resolveStoreRuntimeOptions(options);
+        const destroyRef = resolveOptionalDestroyRef();
+        const store = new DynamicStore(accum, runtimeOptions) as IStore<InferData<TAccum>>;
+        wireMirrors(store, mirrors, destroyRef);
+        wireMirrorKeyed(store, mirrorKeyedDefs, destroyRef);
+        wireSelfMirrors(store, selfMirrors, destroyRef);
+        wireDerives(store, derives, destroyRef);
+        wireSelfDerives(store, selfDerives, destroyRef);
+        wireDeriveFroms(store, deriveFroms, destroyRef);
+        return store as BaseStore<InferEnum<TAccum>, InferData<TAccum>>;
+      };
+      const providedIn =
+        options && "providedIn" in options ? options.providedIn : "root";
+      const token = new InjectionToken<
         BaseStore<InferEnum<TAccum>, InferData<TAccum>>
       >("FlurryxStore", {
-        providedIn: "root",
-        factory: () => {
-          const store = new DynamicStore(accum, options) as IStore<InferData<TAccum>>;
-          wireMirrors(store, mirrors);
-          wireMirrorKeyed(store, mirrorKeyedDefs);
-          wireSelfMirrors(store, selfMirrors);
-          wireDerives(store, derives);
-          wireSelfDerives(store, selfDerives);
-          return store as BaseStore<InferEnum<TAccum>, InferData<TAccum>>;
-        },
+        providedIn,
+        factory,
       });
+      storeFactories.set(token as InjectionToken<unknown>, factory);
+      return token;
     },
   } as ConstrainedBuilder<TEnum, TAccum>;
 }
@@ -831,19 +1116,39 @@ interface InterfaceBuilder<TConfig extends object> {
    * @param options - Must include `extractId` to derive the entity's key from its data.
    * @param targetKey - The keyed slot on this store. Defaults to `sourceKey`.
    */
-  mirrorKeyed<TSourceData extends StoreDataShape<TSourceData>, TEntity>(
+  mirrorKeyed<
+    TSourceData extends StoreDataShape<TSourceData>,
+    TSourceKey extends StoreKey<TSourceData>,
+    TEntity = StoreResourceValue<TSourceData, TSourceKey>
+  >(
     source: InjectionToken<IStore<TSourceData>>,
-    sourceKey: StoreKey<TSourceData>,
+    sourceKey: TSourceKey,
     options: {
       extractId: (data: TEntity | undefined) => KeyedResourceKey | undefined;
+      syncInitial?: boolean;
     },
     targetKey?: StoreKey<ConfigToData<TConfig>>
+  ): InterfaceBuilder<TConfig>;
+  /** Derive a target slot from multiple source store slots. */
+  deriveFrom<
+    const TSources extends readonly BuilderDeriveSourceTuple[],
+    TTargetKey extends StoreKey<ConfigToData<TConfig>>
+  >(
+    sources: TSources,
+    targetKey: TTargetKey,
+    options: BuilderDeriveFromOptions<
+      TSources,
+      ConfigToData<TConfig>[TTargetKey] extends ResourceState<infer TValue>
+        ? TValue
+        : never
+    >
   ): InterfaceBuilder<TConfig>;
   /**
    * Finalize the interface-based builder and create a store `InjectionToken`.
    *
-   * The resulting token is registered with `providedIn: 'root'` and resolves to
-   * a `LazyStore` implementing `IStore<ConfigToData<TConfig>>`.
+   * The resulting token is registered with `providedIn: 'root'` (or the custom
+   * scope specified in `options.providedIn`) and resolves to a `LazyStore`
+   * implementing `IStore<ConfigToData<TConfig>>`.
    *
    * @returns An Angular `InjectionToken` for the configured store.
    *
@@ -858,7 +1163,7 @@ interface InterfaceBuilder<TConfig extends object> {
    * ```
    */
   build(
-    options?: StoreOptions<ConfigToData<TConfig>>
+    options?: StoreBuildOptions<ConfigToData<TConfig>>
   ): InjectionToken<IStore<ConfigToData<TConfig>>>;
 }
 
@@ -867,7 +1172,8 @@ function createInterfaceBuilder<TConfig extends object>(
   mirrorKeyedDefs: readonly MirrorKeyedDef[] = [],
   selfMirrors: readonly SelfMirrorDef[] = [],
   derives: readonly DeriveDef[] = [],
-  selfDerives: readonly SelfDeriveDef[] = []
+  selfDerives: readonly SelfDeriveDef[] = [],
+  deriveFroms: readonly DeriveFromDef[] = []
 ): InterfaceBuilder<TConfig> {
   return {
     mirror(source, sourceKey, targetKey?) {
@@ -881,7 +1187,8 @@ function createInterfaceBuilder<TConfig extends object>(
         mirrorKeyedDefs,
         selfMirrors,
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     mirrorSelf(sourceKey, targetKey) {
@@ -894,7 +1201,8 @@ function createInterfaceBuilder<TConfig extends object>(
         mirrorKeyedDefs,
         [...selfMirrors, def],
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     derive(source, sourceKey, targetKeyOrOptions, maybeOptions?) {
@@ -913,6 +1221,7 @@ function createInterfaceBuilder<TConfig extends object>(
           data: unknown,
           state: ResourceState<unknown>
         ) => unknown,
+        syncInitial: options.syncInitial,
       };
 
       return createInterfaceBuilder<TConfig>(
@@ -920,7 +1229,8 @@ function createInterfaceBuilder<TConfig extends object>(
         mirrorKeyedDefs,
         selfMirrors,
         [...derives, def],
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
     deriveSelf(sourceKey, targetKey, options) {
@@ -931,6 +1241,7 @@ function createInterfaceBuilder<TConfig extends object>(
           data: unknown,
           state: ResourceState<unknown>
         ) => unknown,
+        syncInitial: options.syncInitial,
       };
 
       return createInterfaceBuilder<TConfig>(
@@ -938,7 +1249,8 @@ function createInterfaceBuilder<TConfig extends object>(
         mirrorKeyedDefs,
         selfMirrors,
         derives,
-        [...selfDerives, def]
+        [...selfDerives, def],
+        deriveFroms
       );
     },
     mirrorKeyed(source, sourceKey, options, targetKey?) {
@@ -949,28 +1261,60 @@ function createInterfaceBuilder<TConfig extends object>(
         extractId: options.extractId as (
           data: unknown
         ) => KeyedResourceKey | undefined,
+        syncInitial: options.syncInitial,
       };
       return createInterfaceBuilder<TConfig>(
         mirrors,
         [...mirrorKeyedDefs, def],
         selfMirrors,
         derives,
-        selfDerives
+        selfDerives,
+        deriveFroms
       );
     },
-    build(options?: StoreOptions<ConfigToData<TConfig>>) {
-      return new InjectionToken("FlurryxStore", {
-        providedIn: "root",
-        factory: () => {
-          const store = new LazyStore(options) as IStore<AnyStoreData>;
-          wireMirrors(store, mirrors);
-          wireMirrorKeyed(store, mirrorKeyedDefs);
-          wireSelfMirrors(store, selfMirrors);
-          wireDerives(store, derives);
-          wireSelfDerives(store, selfDerives);
-          return store as unknown as IStore<ConfigToData<TConfig>>;
-        },
-      });
+    deriveFrom(sources, targetKey, options) {
+      const def: DeriveFromDef = {
+        sources,
+        targetKey,
+        mapData: options.mapData as (
+          values: readonly unknown[],
+          states: readonly ResourceState<unknown>[]
+        ) => unknown,
+        syncInitial: options.syncInitial,
+      };
+      return createInterfaceBuilder<TConfig>(
+        mirrors,
+        mirrorKeyedDefs,
+        selfMirrors,
+        derives,
+        selfDerives,
+        [...deriveFroms, def]
+      );
+    },
+    build(options?: StoreBuildOptions<ConfigToData<TConfig>>) {
+      const factory = () => {
+        const runtimeOptions = resolveStoreRuntimeOptions(options);
+        const destroyRef = resolveOptionalDestroyRef();
+        const store = new LazyStore(runtimeOptions) as unknown as IStore<AnyStoreData>;
+        wireMirrors(store, mirrors, destroyRef);
+        wireMirrorKeyed(store, mirrorKeyedDefs, destroyRef);
+        wireSelfMirrors(store, selfMirrors, destroyRef);
+        wireDerives(store, derives, destroyRef);
+        wireSelfDerives(store, selfDerives, destroyRef);
+        wireDeriveFroms(store, deriveFroms, destroyRef);
+        return store as unknown as IStore<ConfigToData<TConfig>>;
+      };
+      const providedIn =
+        options && "providedIn" in options ? options.providedIn : "root";
+      const token = new InjectionToken<IStore<ConfigToData<TConfig>>>(
+        "FlurryxStore",
+        {
+          providedIn,
+          factory,
+        }
+      );
+      storeFactories.set(token as InjectionToken<unknown>, factory);
+      return token;
     },
   };
 }

@@ -1,5 +1,5 @@
 import { signal, computed, type Signal } from "@angular/core";
-import type { StoreDataShape, StoreKey } from "./types";
+import type { StoreDataShape, StoreHydrationOptions, StoreKey } from "./types";
 import type {
   StoreMessage,
   StoreSnapshot,
@@ -34,9 +34,11 @@ export type {
   ClearAllStoreMessage,
   StartLoadingStoreMessage,
   StopLoadingStoreMessage,
+  StartRefreshingStoreMessage,
   UpdateKeyedOneStoreMessage,
   ClearKeyedOneStoreMessage,
   StartKeyedLoadingStoreMessage,
+  StartKeyedRefreshingStoreMessage,
 } from "./store-messages";
 export {
   INVALID_HISTORY_INDEX_ERROR,
@@ -55,6 +57,7 @@ export type {
   StoreMessageChannel,
   StoreMessageChannelStorage,
   StoreMessageChannelOptions,
+  InMemoryStoreMessageChannelOptions,
   CompositeStoreMessageChannelOptions,
   StorageStoreMessageChannelOptions,
   BrowserStorageStoreMessageChannelOptions,
@@ -269,6 +272,8 @@ interface CreateStoreHistoryConfig<
   readonly getAllKeys: () => Iterable<TKey>;
   readonly applyMessage: (message: StoreMessage<TData, TKey>) => boolean;
   readonly channel?: StoreMessageChannel<TData, TKey>;
+  readonly maxHistory?: number;
+  readonly hydrate?: boolean | StoreHydrationOptions<TData, TKey>;
   readonly clock?: () => number;
 }
 
@@ -503,20 +508,32 @@ function upsertStableReadonlyCollectionItem<
     readonly id: number;
   }
 >(input: StableReadonlyCollectionUpsertInput<TItem>): readonly TItem[] {
-  const existingIndex = input.items.findIndex(
-    (candidate) => candidate.id === input.item.id
-  );
+  const { items, item } = input;
+  const length = items.length;
+
+  // Fast path: most upserts update the most recently appended item
+  let existingIndex = -1;
+  if (length > 0 && items[length - 1]!.id === item.id) {
+    existingIndex = length - 1;
+  } else {
+    for (let i = length - 2; i >= 0; i--) {
+      if (items[i]!.id === item.id) {
+        existingIndex = i;
+        break;
+      }
+    }
+  }
 
   if (existingIndex === -1) {
     return appendStableReadonlyCollectionItem(input);
   }
 
-  if (Object.is(input.items[existingIndex], input.item)) {
-    return input.items;
+  if (Object.is(items[existingIndex], item)) {
+    return items;
   }
 
-  const nextItems = [...input.items];
-  nextItems[existingIndex] = input.item;
+  const nextItems = items.slice();
+  nextItems[existingIndex] = item;
   return createStableReadonlyCollection(nextItems);
 }
 
@@ -559,25 +576,99 @@ export function createStoreHistory<
 >(
   config: CreateStoreHistoryConfig<TData, TKey>
 ): StoreHistoryDriver<TData, TKey> {
+  const isExternalChannel = config.channel !== undefined;
   const messageChannel =
     config.channel ?? createInMemoryStoreMessageChannel<TData, TKey>();
+  const maxHistory =
+    config.maxHistory !== undefined && config.maxHistory >= 1
+      ? Math.floor(config.maxHistory)
+      : undefined;
   const clock = config.clock ?? Date.now;
-  let history: readonly StoreHistoryEntry<TData, TKey>[] = [
-    {
-      id: null,
-      index: 0,
-      message: null,
-      snapshot: config.captureSnapshot(),
-      acknowledgedAt: null,
-    },
-  ];
+  const initialEntry: StoreHistoryEntry<TData, TKey> = Object.freeze({
+    id: null,
+    index: 0,
+    message: null,
+    snapshot: config.captureSnapshot(),
+    acknowledgedAt: null,
+  });
+  let history: readonly StoreHistoryEntry<TData, TKey>[] = [initialEntry];
   let currentIndex = 0;
-  let historyCollection = createStableReadonlyCollection(
-    history.map((entry) => cloneValue(entry))
-  );
+  let historyCollection: readonly StoreHistoryEntry<TData, TKey>[] =
+    createStableReadonlyCollection(history);
   let messageCollection = createStableReadonlyCollection(
-    messageChannel.getMessages().map((record) => cloneValue(record))
+    isExternalChannel ? messageChannel.getMessages() : []
   );
+
+  // Automatic hydration from persisted channel messages (no re-publishing)
+  const hydrationOption = config.hydrate;
+  const shouldHydrate =
+    hydrationOption === true ||
+    (typeof hydrationOption === "object" &&
+      hydrationOption !== null &&
+      hydrationOption.enabled !== false);
+
+  if (shouldHydrate && isExternalChannel) {
+    const acknowledgedRecords = messageCollection.filter(
+      (record) => record.status === "acknowledged"
+    );
+
+    if (acknowledgedRecords.length > 0) {
+      const hydratedEntries: StoreHistoryEntry<TData, TKey>[] = [initialEntry];
+
+      for (const record of acknowledgedRecords) {
+        try {
+          if (config.applyMessage(record.message)) {
+            hydratedEntries.push(
+              Object.freeze({
+                id: record.id,
+                index: hydratedEntries.length,
+                message: record.message,
+                snapshot: config.captureSnapshot(),
+                acknowledgedAt: record.acknowledgedAt,
+              })
+            );
+          }
+        } catch {
+          // Ignore individual corrupted/incompatible records during hydration
+        }
+      }
+
+      if (
+        typeof hydrationOption === "object" &&
+        hydrationOption !== null &&
+        typeof hydrationOption.migrate === "function"
+      ) {
+        const persistedVersion = hydrationOption.version ?? 0;
+        const currentSnapshot = config.captureSnapshot();
+        const migrated = hydrationOption.migrate(
+          cloneValue(currentSnapshot),
+          persistedVersion
+        );
+        config.applySnapshot(migrated);
+        const lastIndex = hydratedEntries.length - 1;
+        const lastEntry = hydratedEntries[lastIndex]!;
+        hydratedEntries[lastIndex] = Object.freeze({
+          ...lastEntry,
+          snapshot: config.captureSnapshot(),
+        });
+      }
+
+      const boundedHydrated =
+        maxHistory !== undefined && hydratedEntries.length > maxHistory
+          ? hydratedEntries
+              .slice(hydratedEntries.length - maxHistory)
+              .map((entry, idx) =>
+                entry.index === idx
+                  ? entry
+                  : Object.freeze({ ...entry, index: idx })
+              )
+          : hydratedEntries;
+
+      history = boundedHydrated;
+      historyCollection = createStableReadonlyCollection(boundedHydrated);
+      currentIndex = boundedHydrated.length - 1;
+    }
+  }
 
   const version = signal(0);
   function notifyVersion(): void {
@@ -586,18 +677,31 @@ export function createStoreHistory<
 
   function recordSnapshot(record: StoreMessageRecord<TData, TKey>): void {
     const nextIndex = history.length;
-    const nextHistoryEntry: StoreHistoryEntry<TData, TKey> = {
+    const nextHistoryEntry: StoreHistoryEntry<TData, TKey> = Object.freeze({
       id: record.id,
       index: nextIndex,
-      message: cloneValue(record.message),
+      message: record.message,
       snapshot: config.captureSnapshot(),
       acknowledgedAt: record.acknowledgedAt,
-    };
+    });
+
+    if (maxHistory !== undefined && history.length >= maxHistory) {
+      const trimmed = [...history.slice(history.length - maxHistory + 1), nextHistoryEntry];
+      const reindexed = trimmed.map((entry, idx) =>
+        entry.index === idx
+          ? entry
+          : Object.freeze({ ...entry, index: idx })
+      );
+      history = reindexed;
+      historyCollection = createStableReadonlyCollection(reindexed);
+      currentIndex = reindexed.length - 1;
+      return;
+    }
 
     history = [...history, nextHistoryEntry];
     historyCollection = appendStableReadonlyCollectionItem({
       items: historyCollection,
-      item: cloneValue(nextHistoryEntry),
+      item: nextHistoryEntry,
     });
     currentIndex = nextIndex;
   }
@@ -678,7 +782,6 @@ export function createStoreHistory<
     const messageDeadLetter = getMessageDeadLetterMeta(record.message);
     const nextRecord: StoreMessageRecord<TData, TKey> = {
       ...record,
-      message: cloneValue(record.message),
       status,
       attempts: record.attempts + 1,
       lastAttemptedAt: attemptedAt,
@@ -697,7 +800,7 @@ export function createStoreHistory<
     messageChannel.saveMessage(nextRecord);
     messageCollection = upsertStableReadonlyCollectionItem({
       items: messageCollection,
-      item: cloneValue(nextRecord),
+      item: nextRecord,
     });
     return nextRecord;
   }
@@ -708,20 +811,16 @@ export function createStoreHistory<
       readonly recordHistory?: boolean;
     }
   ): boolean {
-    const clonedMessage = cloneValue(record.message);
     const attemptedAt = clock();
 
     try {
-      const acknowledged = config.applyMessage(clonedMessage);
+      const acknowledged = config.applyMessage(record.message);
       if (!acknowledged) {
         throw new Error(MESSAGE_NOT_ACKNOWLEDGED_ERROR);
       }
 
       const acknowledgedRecord = persistMessageAttempt(
-        {
-          ...record,
-          message: clonedMessage,
-        },
+        record,
         "acknowledged",
         null,
         attemptedAt
@@ -736,10 +835,7 @@ export function createStoreHistory<
       return true;
     } catch (error) {
       persistMessageAttempt(
-        {
-          ...record,
-          message: clonedMessage,
-        },
+        record,
         "dead-letter",
         getErrorMessage(error),
         attemptedAt
@@ -847,11 +943,14 @@ export function createStoreHistory<
 
   const messagesSignal = computed(() => {
     version();
+    if (!isExternalChannel) {
+      return messageCollection;
+    }
     messageCollection = syncStableReadonlyCollectionById({
       items: messageCollection,
       sourceItems: messageChannel.getMessages(),
       getSourceId: (record) => record.id,
-      createItem: (record) => cloneValue(record),
+      createItem: (record) => record,
       areEquivalent: areStoreMessageRecordsEquivalent,
     });
     return messageCollection;
@@ -870,7 +969,7 @@ export function createStoreHistory<
       const record = messageChannel.publish(message);
       messageCollection = appendStableReadonlyCollectionItem({
         items: messageCollection,
-        item: cloneValue(record),
+        item: record,
       });
       return consumeRecord(record);
     },

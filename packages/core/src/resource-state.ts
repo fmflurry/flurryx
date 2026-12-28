@@ -22,8 +22,10 @@
  * ```
  */
 export interface ResourceState<T> {
-  /** Whether the resource is currently being fetched. */
+  /** Whether the resource is currently being fetched (initial or blocking load). */
   isLoading?: boolean;
+  /** Whether the resource is revalidating in the background while retaining previous `data` (SWR). */
+  isRefreshing?: boolean;
   /** The data payload. `undefined` until the first successful fetch. */
   data?: T;
   /** `'Success'` after a successful fetch, `'Error'` after a failure. `undefined` while idle or loading. */

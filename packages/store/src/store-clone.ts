@@ -11,8 +11,7 @@ import type { ResourceState } from "@flurryx/core";
  */
 export function cloneValue<T>(value: T): T {
   if (value !== null && typeof value === "object") {
-    const existingClone = cloneReference(value, new WeakMap<object, unknown>());
-    return existingClone as T;
+    return cloneReference(value, new WeakMap<object, unknown>());
   }
 
   return value;
@@ -27,6 +26,44 @@ function cloneReference<T extends object>(
     return seenClone as T;
   }
 
+  if (Array.isArray(value)) {
+    const length = value.length;
+    const clonedArray = new Array<unknown>(length);
+    seen.set(value, clonedArray);
+    for (let i = 0; i < length; i++) {
+      if (i in value) {
+        clonedArray[i] = cloneValueWithSeen(value[i], seen);
+      }
+    }
+    return clonedArray as T;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+
+  // Fast path for plain objects (avoids Reflect.ownKeys / getOwnPropertyDescriptor / defineProperty overhead)
+  if (proto === Object.prototype || proto === null) {
+    const clonedObject: Record<PropertyKey, unknown> =
+      proto === null ? Object.create(null) : {};
+    seen.set(value, clonedObject);
+
+    const record = value as Record<PropertyKey, unknown>;
+    const keys = Object.keys(record);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      clonedObject[key] = cloneValueWithSeen(record[key], seen);
+    }
+
+    const symbols = Object.getOwnPropertySymbols(record);
+    for (let i = 0; i < symbols.length; i++) {
+      const sym = symbols[i]!;
+      if (Object.prototype.propertyIsEnumerable.call(record, sym)) {
+        clonedObject[sym] = cloneValueWithSeen(record[sym], seen);
+      }
+    }
+
+    return clonedObject as T;
+  }
+
   if (value instanceof Date) {
     return new Date(value.getTime()) as T;
   }
@@ -34,44 +71,33 @@ function cloneReference<T extends object>(
   if (value instanceof Map) {
     const clonedMap = new Map<unknown, unknown>();
     seen.set(value, clonedMap);
-    value.forEach((entryValue, key) => {
+    for (const [key, entryValue] of value) {
       clonedMap.set(
         cloneValueWithSeen(key, seen),
         cloneValueWithSeen(entryValue, seen)
       );
-    });
+    }
     return clonedMap as T;
   }
 
   if (value instanceof Set) {
     const clonedSet = new Set<unknown>();
     seen.set(value, clonedSet);
-    value.forEach((entryValue) => {
+    for (const entryValue of value) {
       clonedSet.add(cloneValueWithSeen(entryValue, seen));
-    });
+    }
     return clonedSet as T;
   }
 
-  if (Array.isArray(value)) {
-    const clonedArray: unknown[] = [];
-    seen.set(value, clonedArray);
-    value.forEach((item, index) => {
-      clonedArray[index] = cloneValueWithSeen(item, seen);
-    });
-
-    return clonedArray as T;
-  }
-
-  const clonedObject = Object.create(Object.getPrototypeOf(value)) as Record<
-    PropertyKey,
-    unknown
-  >;
+  const clonedObject = Object.create(proto) as Record<PropertyKey, unknown>;
   seen.set(value, clonedObject);
 
-  Reflect.ownKeys(value).forEach((key) => {
+  const ownKeys = Reflect.ownKeys(value);
+  for (let i = 0; i < ownKeys.length; i++) {
+    const key = ownKeys[i]!;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor) {
-      return;
+      continue;
     }
 
     if ("value" in descriptor) {
@@ -79,7 +105,7 @@ function cloneReference<T extends object>(
     }
 
     Object.defineProperty(clonedObject, key, descriptor);
-  });
+  }
 
   return clonedObject as T;
 }
@@ -104,21 +130,21 @@ export function createSnapshotRestorePatch<
   TState extends ResourceState<unknown>
 >(currentState: TState, snapshotState: TState): Partial<TState> {
   const patch: Record<PropertyKey, unknown> = {};
-  const keys = new Set([
-    ...Reflect.ownKeys(currentState),
-    ...Reflect.ownKeys(snapshotState),
-  ]);
+  const snapshotRecord = snapshotState as Record<PropertyKey, unknown>;
+  const currentKeys = Reflect.ownKeys(currentState);
+  const snapshotKeys = Reflect.ownKeys(snapshotState);
 
-  keys.forEach((key) => {
-    if (Object.prototype.hasOwnProperty.call(snapshotState, key)) {
-      patch[key] = cloneValue(
-        (snapshotState as Record<PropertyKey, unknown>)[key]
-      );
-      return;
+  for (let i = 0; i < snapshotKeys.length; i++) {
+    const key = snapshotKeys[i]!;
+    patch[key] = cloneValue(snapshotRecord[key]);
+  }
+
+  for (let i = 0; i < currentKeys.length; i++) {
+    const key = currentKeys[i]!;
+    if (!Object.prototype.hasOwnProperty.call(snapshotState, key)) {
+      patch[key] = undefined;
     }
-
-    patch[key] = undefined;
-  });
+  }
 
   return patch as Partial<TState>;
 }

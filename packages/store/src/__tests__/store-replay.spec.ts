@@ -11,6 +11,7 @@ import {
   createCompositeStoreMessageChannel,
   createInMemoryStoreMessageChannel,
   createStorageStoreMessageChannel,
+  immutable,
   type StoreHistoryEntry,
   type StoreMessageChannel,
 } from "../index";
@@ -1221,22 +1222,59 @@ describe("built-in store broker integration", () => {
     expect(store.undo()).toBe(false);
   });
 
-  it("supports historyLimit as an alias for maxHistory", () => {
+  it("supports historyLimit: 0 to disable snapshots and acknowledged message retention", () => {
+    const token = Store.for<IntegrationStoreConfig>().build({
+      historyLimit: 0,
+    });
+    const store = createFromToken(token);
+
+    for (let i = 1; i <= 5; i++) {
+      store.update("MESSAGES", { data: [String(i)], status: "Success" });
+    }
+
+    expect(store.getHistory()).toHaveLength(1);
+    expect(store.getMessages()).toHaveLength(0);
+    expect(store.messages()).toHaveLength(0);
+    expect(store.undo()).toBe(false);
+    expect(store.get("MESSAGES")().data).toEqual(["5"]);
+  });
+
+  it("supports historyLimit: N to retain N newest writes and N acknowledged messages", () => {
     const token = Store.for<IntegrationStoreConfig>().build({
       historyLimit: 2,
     });
     const store = createFromToken(token);
 
-    store.update("MESSAGES", { data: ["1"], status: "Success" });
-    store.update("MESSAGES", { data: ["2"], status: "Success" });
-    store.update("MESSAGES", { data: ["3"], status: "Success" });
+    for (let i = 1; i <= 5; i++) {
+      store.update("MESSAGES", { data: [String(i)], status: "Success" });
+    }
 
-    const history = store.history();
-    expect(history).toHaveLength(2);
-    expect(history.map((e) => e.snapshot.MESSAGES?.data)).toEqual([
-      ["2"],
-      ["3"],
-    ]);
+    expect(store.getHistory().map((entry) => entry.index)).toEqual([0, 1, 2]);
+    expect(store.getMessages()).toHaveLength(2);
+    expect(store.messages()).toHaveLength(2);
+    expect(store.undo()).toBe(true);
+    expect(store.get("MESSAGES")().data).toEqual(["4"]);
+    expect(store.undo()).toBe(true);
+    expect(store.get("MESSAGES")().data).toEqual(["3"]);
+    expect(store.undo()).toBe(false);
+  });
+
+  it("shares values frozen with immutable() by reference while still cloning plain values", () => {
+    const token = Store.for<IntegrationStoreConfig>().build({
+      historyLimit: 0,
+    });
+    const store = createFromToken(token);
+
+    const frozen = immutable(["a", "b"]);
+    const plain = ["c", "d"];
+
+    store.update("MESSAGES", { data: frozen, status: "Success" });
+    expect(store.get("MESSAGES")().data).toBe(frozen);
+    expect(Object.isFrozen(frozen)).toBe(true);
+
+    store.update("MESSAGES", { data: plain, status: "Success" });
+    expect(store.get("MESSAGES")().data).not.toBe(plain);
+    expect(store.get("MESSAGES")().data).toEqual(plain);
   });
 
   it("structurally shares unchanged slot states across consecutive snapshots", () => {

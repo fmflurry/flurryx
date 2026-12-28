@@ -183,7 +183,10 @@ export interface StoreOptions<
    */
   readonly maxHistory?: number;
   /**
-   * Alias for {@link maxHistory}. When both are provided, `maxHistory` takes precedence.
+   * How many writes the store keeps in its history, and, with the default in-memory channel,
+   * how many acknowledged records its message log keeps. Older entries are dropped, so `undo`,
+   * `restoreStoreAt`, and `replay` reach only what is kept. `0` keeps no history and takes no
+   * snapshot on writes. Defaults to unbounded.
    */
   readonly historyLimit?: number;
   /**

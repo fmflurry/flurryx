@@ -273,6 +273,7 @@ interface CreateStoreHistoryConfig<
   readonly applyMessage: (message: StoreMessage<TData, TKey>) => boolean;
   readonly channel?: StoreMessageChannel<TData, TKey>;
   readonly maxHistory?: number;
+  readonly historyLimit?: number;
   readonly hydrate?: boolean | StoreHydrationOptions<TData, TKey>;
   readonly clock?: () => number;
 }
@@ -577,8 +578,16 @@ export function createStoreHistory<
   config: CreateStoreHistoryConfig<TData, TKey>
 ): StoreHistoryDriver<TData, TKey> {
   const isExternalChannel = config.channel !== undefined;
+  const historyLimit =
+    config.historyLimit !== undefined && config.historyLimit >= 0
+      ? Math.floor(config.historyLimit)
+      : Infinity;
+  const bounded = historyLimit !== Infinity;
   const messageChannel =
-    config.channel ?? createInMemoryStoreMessageChannel<TData, TKey>();
+    config.channel ??
+    createInMemoryStoreMessageChannel<TData, TKey>(
+      bounded ? { limit: historyLimit } : undefined
+    );
   const maxHistory =
     config.maxHistory !== undefined && config.maxHistory >= 1
       ? Math.floor(config.maxHistory)
@@ -676,6 +685,10 @@ export function createStoreHistory<
   }
 
   function recordSnapshot(record: StoreMessageRecord<TData, TKey>): void {
+    if (historyLimit === 0) {
+      return;
+    }
+
     const nextIndex = history.length;
     const nextHistoryEntry: StoreHistoryEntry<TData, TKey> = Object.freeze({
       id: record.id,
@@ -686,7 +699,10 @@ export function createStoreHistory<
     });
 
     if (maxHistory !== undefined && history.length >= maxHistory) {
-      const trimmed = [...history.slice(history.length - maxHistory + 1), nextHistoryEntry];
+      const trimmed = [
+        ...history.slice(history.length - maxHistory + 1),
+        nextHistoryEntry,
+      ];
       const reindexed = trimmed.map((entry, idx) =>
         entry.index === idx
           ? entry
@@ -704,6 +720,20 @@ export function createStoreHistory<
       item: nextHistoryEntry,
     });
     currentIndex = nextIndex;
+
+    const excess = history.length - 1 - historyLimit;
+    if (excess > 0) {
+      const reindex = (
+        entry: StoreHistoryEntry<TData, TKey>,
+        index: number
+      ): StoreHistoryEntry<TData, TKey> =>
+        entry.index === index ? entry : Object.freeze({ ...entry, index });
+      history = history.slice(excess).map(reindex);
+      historyCollection = createStableReadonlyCollection(
+        historyCollection.slice(excess).map(reindex)
+      );
+      currentIndex -= excess;
+    }
   }
 
   function truncateFutureHistory(): void {
@@ -798,6 +828,9 @@ export function createStoreHistory<
     };
 
     messageChannel.saveMessage(nextRecord);
+    if (bounded) {
+      return nextRecord;
+    }
     messageCollection = upsertStableReadonlyCollectionItem({
       items: messageCollection,
       item: nextRecord,
@@ -943,7 +976,7 @@ export function createStoreHistory<
 
   const messagesSignal = computed(() => {
     version();
-    if (!isExternalChannel) {
+    if (!isExternalChannel && !bounded) {
       return messageCollection;
     }
     messageCollection = syncStableReadonlyCollectionById({
@@ -967,10 +1000,12 @@ export function createStoreHistory<
     currentIndexSignal,
     publish(message) {
       const record = messageChannel.publish(message);
-      messageCollection = appendStableReadonlyCollectionItem({
-        items: messageCollection,
-        item: record,
-      });
+      if (!bounded) {
+        messageCollection = appendStableReadonlyCollectionItem({
+          items: messageCollection,
+          item: record,
+        });
+      }
       return consumeRecord(record);
     },
     replay(input: number | readonly number[]) {

@@ -75,6 +75,11 @@ export interface InMemoryStoreMessageChannelOptions {
    * When exceeded, the oldest messages are evicted in O(1).
    */
   readonly maxMessages?: number;
+  /**
+   * Optional maximum number of acknowledged message records to retain, newest first.
+   * Pending and dead-letter records are always kept. Pass `0` to evict all acknowledged records.
+   */
+  readonly limit?: number;
 }
 
 /** Options for {@link createCompositeStoreMessageChannel}. The first channel is the primary (reads + id allocation); replicas receive all writes. */
@@ -424,19 +429,40 @@ export function createInMemoryStoreMessageChannel<
     options?.maxMessages !== undefined && options.maxMessages >= 1
       ? Math.floor(options.maxMessages)
       : undefined;
+  const limit =
+    options?.limit !== undefined && options.limit >= 0
+      ? Math.floor(options.limit)
+      : Infinity;
   const messagesById = new Map<number, StoreMessageRecord<TData, TKey>>();
   let nextId = 1;
 
   function enforceMaxMessages(): void {
-    if (maxMessages === undefined) {
-      return;
-    }
-    while (messagesById.size > maxMessages) {
-      const oldestKey = messagesById.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
+    if (maxMessages !== undefined) {
+      while (messagesById.size > maxMessages) {
+        const oldestKey = messagesById.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        messagesById.delete(oldestKey);
       }
-      messagesById.delete(oldestKey);
+    }
+
+    if (limit !== Infinity) {
+      let acknowledgedCount = 0;
+      for (const entry of messagesById.values()) {
+        if (entry.status === "acknowledged") {
+          acknowledgedCount += 1;
+        }
+      }
+      let extra = acknowledgedCount - limit;
+      if (extra > 0) {
+        for (const [id, entry] of messagesById.entries()) {
+          if (entry.status === "acknowledged" && extra > 0) {
+            messagesById.delete(id);
+            extra -= 1;
+          }
+        }
+      }
     }
   }
 

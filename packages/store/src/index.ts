@@ -48,7 +48,7 @@ export type {
   StoreSignal,
   StoreCacheInvalidateEvent,
 } from "./types";
-export { cloneValue, createSnapshotRestorePatch } from "./store-clone";
+export { cloneValue, immutable, createSnapshotRestorePatch } from "./store-clone";
 export type { StoreDeadLetterCommand, StoreDeadLetterMeta } from "./store-dead-letter";
 export {
   createInMemoryStoreMessageChannel,

@@ -80,6 +80,7 @@ import {
   syncToKeyedStore,
   selectResource,
   selectKeyed,
+  immutable,
 } from "flurryx";
 import type { KeyedResourceData, ResourceState } from "flurryx";
 import { httpErrorNormalizer } from "flurryx/http";
@@ -103,6 +104,14 @@ interface ProductStoreConfig {
 export const ProductStore = Store.for<ProductStoreConfig>().build({
   maxHistory: 50,
 });
+
+// High-frequency streaming store (0 snapshots & 0 acknowledged message records)
+export const StreamStore = Store.for<StreamConfig>().build({
+  historyLimit: 0,
+});
+// Wrap immutable/never-mutated payloads with `immutable(value)` to deep-freeze
+// and share them by reference (O(1) zero-copy) across updates and snapshots:
+store.updateKeyedOne("MESSAGES", id, immutable(rows));
 ```
 
 **Component/Route-scoped store (`providedIn: null`)**:
@@ -326,13 +335,14 @@ Or build a custom multi-store inspector with `createStoreDevtools`, `diffSnapsho
 - Do not call global `clearAllStores()` inside SSR request handlers (use `inject(STORE_REGISTRY).clearAll()`)
 - Do not use `store.undo()` to implement optimistic rollback (use `optimisticUpdate` / `optimisticKeyedUpdate` so concurrent slot/key mutations are preserved)
 - Do not write 4 manual `computed()` properties per slot when `store.select()` / `store.selectKeyed()` provides them out of the box
-- Do not omit `maxHistory` / `maxMessages` on long-lived high-frequency stores
+- Do not omit `maxHistory` / `historyLimit` / `maxMessages` on long-lived high-frequency stores (use `historyLimit: 0` + `immutable(payload)` for hot streaming stores)
 
 ## Quick Reference
 
 | Task                           | Preferred API                                                        |
 | ------------------------------ | -------------------------------------------------------------------- |
-| Define a root store            | `Store.for<Config>().build({ maxHistory: 50 })`                      |
+| Define a root store            | `Store.for<Config>().build({ maxHistory: 50 })` (or `{ historyLimit: 0 }` for hot streams) |
+| Zero-copy frozen payload       | `immutable(value)` — deep-freezes and skips `cloneValue()` on writes |
 | Define a scoped store          | `Store.for<Config>().build({ providedIn: null })` + `provideStore()` |
 | Hydrate from localStorage      | `.build({ channel, hydrate: true \| { version, migrate } })`         |
 | Fine-grained slot view         | `store.select('LIST')` / `selectResource(store, 'LIST')`             |

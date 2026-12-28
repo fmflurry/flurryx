@@ -75,6 +75,7 @@ describe("flurryx SKILL.md evals — structure & grounding", () => {
       "mirrorKey",
       "collectKeyed",
       "isAnyKeyRefreshing",
+      "immutable",
     ];
 
     for (const symbol of expectedMainExports) {
@@ -173,6 +174,7 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
         optimisticUpdate,
         optimisticKeyedUpdate,
         mirrorKey,
+        immutable,
         createLocalStorageStoreMessageChannel,
         type KeyedResourceData,
       } from "flurryx";
@@ -189,7 +191,7 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
       }
       interface DashboardConfig { FILTERED: Product[]; }
 
-      const ProjectsStore = Store.for<ProjectsConfig>().build({ historyLimit: 50 });
+      const ProjectsStore = Store.for<ProjectsConfig>().build({ historyLimit: 0 });
       const ProductsStore = Store.for<ProductsConfig>().build({
         channel: createLocalStorageStoreMessageChannel({ storageKey: "products", maxMessages: 100 }),
         maxHistory: 50,
@@ -227,6 +229,7 @@ describe("flurryx SKILL.md evals — TypeScript compilation of skill patterns", 
         const directLoading: boolean | undefined = detailState().isLoading;
         store.invalidateCacheFor("LIST");
         store.invalidateCacheFor("DETAIL", "p1");
+        store.update("LIST", { data: immutable([] as Product[]), status: "Success" });
 
         const detailLoader = createKeyedLoader(
           store,

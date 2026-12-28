@@ -216,7 +216,8 @@ export abstract class BaseStore<
       getAllKeys: () => this.storeKeys,
       applyMessage: (message) => consumer.applyMessage(message),
       channel: options?.channel,
-      maxHistory: options?.maxHistory ?? options?.historyLimit,
+      maxHistory: options?.maxHistory,
+      historyLimit: options?.historyLimit,
       hydrate: options?.hydrate,
     });
 

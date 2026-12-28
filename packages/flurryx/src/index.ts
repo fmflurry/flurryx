@@ -33,6 +33,7 @@ export {
   deriveFrom,
   collectKeyed,
   cloneValue,
+  immutable,
   createSnapshotRestorePatch,
   createInMemoryStoreMessageChannel,
   createStorageStoreMessageChannel,

@@ -1,5 +1,36 @@
 import type { ResourceState } from "@flurryx/core";
 
+const immutableValues = new WeakSet<object>();
+
+function freezeDeep(value: unknown): void {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    immutableValues.has(value)
+  ) {
+    return;
+  }
+
+  immutableValues.add(value);
+  Reflect.ownKeys(value).forEach((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor && "value" in descriptor) {
+      freezeDeep(descriptor.value);
+    }
+  });
+  Object.freeze(value);
+}
+
+/**
+ * Deep-freezes `value` and marks it so every copy a store makes (updates,
+ * message log entries, history snapshots) shares it by reference instead of
+ * deep-cloning it. Only pass data that will never be mutated again.
+ */
+export function immutable<T>(value: T): T {
+  freezeDeep(value);
+  return value;
+}
+
 /**
  * Creates a deep clone of the given value.
  *
@@ -21,6 +52,10 @@ function cloneReference<T extends object>(
   value: T,
   seen: WeakMap<object, unknown>
 ): T {
+  if (immutableValues.has(value)) {
+    return value;
+  }
+
   const seenClone = seen.get(value);
   if (seenClone) {
     return seenClone as T;

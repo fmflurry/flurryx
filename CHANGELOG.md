@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] — 2026-12-28
+
+### Added
+
+- **`immutable<T>(value: T): T` (`@flurryx/store`, `flurryx`)** — deep-freezes a value and marks it so store updates, message log entries, and snapshots share it by reference in O(1) instead of deep-cloning it on every write.
+- **Full `historyLimit` support (`@flurryx/store`)** — bounds both snapshot history and acknowledged in-memory channel message retention (`limit` option on `createInMemoryStoreMessageChannel`), including `historyLimit: 0` to disable snapshotting and acknowledged message retention entirely on high-frequency stores.
+
 ## [1.5.0] — 2026-12-28
 
 ### Restored & Unified (100% backward-compatible with `1.3.5` + all `1.4.0` features)

@@ -1,6 +1,6 @@
 {
   "name": "@flurryx/rx",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "RxJS operators and decorators for flurryx stores",
   "license": "MIT",
   "type": "module",
@@ -38,8 +38,8 @@
   },
   "sideEffects": false,
   "dependencies": {
-    "@flurryx/core": "1.5.0",
-    "@flurryx/store": "1.5.0"
+    "@flurryx/core": "1.5.1",
+    "@flurryx/store": "1.5.1"
   },
   "peerDependencies": {
     "@angular/core": ">=17.0.0",

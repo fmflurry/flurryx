@@ -28,6 +28,7 @@ const MESSAGE_TYPE_LABELS: Readonly<Record<string, string>> = {
   clearKeyedOne: "Removed item",
   startKeyedLoading: "Loading item",
   startKeyedRefreshing: "Refreshing item",
+  ensureKeyedSlot: "Init item",
 };
 
 /** Returns a human-readable label for a store message type. */

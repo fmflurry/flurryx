@@ -180,6 +180,7 @@ function toObservable<T>(input: Observable<T> | Promise<T>): Observable<T> {
  * - Automatic loading & error normalization
  * - Race-condition cancellation (`strategy: 'switch' | 'exhaust' | 'merge'`)
  * - TTL caching + Stale-While-Revalidate (`cache: { staleTime, ttl }`) with `isRefreshing`
+ * - Automatic cache invalidation via `store.invalidateCacheFor(key)`
  * - Zero `experimentalDecorators` required
  *
  * @example
@@ -221,6 +222,12 @@ export function createLoader<
   let activeSubject: ReplaySubject<TValue> | undefined;
   let requestSeq = 0;
 
+  // Hook into store.invalidateCacheFor(key) so cache entries are cleared without wiping store state.
+  store.onCacheInvalidate?.(key, () => {
+    lastFetchedAt = undefined;
+    lastArgsKey = undefined;
+  });
+
   function resolveCommand(args: TArgs): StoreDeadLetterCommand | undefined {
     const cmd = options.deadLetterCommand;
     if (!cmd) {
@@ -229,10 +236,18 @@ export function createLoader<
     return typeof cmd === "function" ? cmd(...args) : cmd;
   }
 
-  function runFetch(args: TArgs, backgroundRefresh: boolean): Observable<TValue> {
+  function runFetch(
+    args: TArgs,
+    backgroundRefresh: boolean
+  ): Observable<TValue> {
     const argsKey = serializeKey(args);
 
-    if (strategy === "exhaust" && activeSub && !activeSub.closed && activeSubject) {
+    if (
+      strategy === "exhaust" &&
+      activeSub &&
+      !activeSub.closed &&
+      activeSubject
+    ) {
       return activeSubject.asObservable();
     }
 
@@ -320,7 +335,11 @@ export function createLoader<
       const state = store.get(key)();
       const argsKey = serializeKey(args);
 
-      if (cacheConfig && lastArgsKey === argsKey && lastFetchedAt !== undefined) {
+      if (
+        cacheConfig &&
+        lastArgsKey === argsKey &&
+        lastFetchedAt !== undefined
+      ) {
         const hasData = state.status === "Success" && state.data !== undefined;
         const age = clock() - lastFetchedAt;
         const isExpired =
@@ -369,7 +388,8 @@ export function createLoader<
 
 /**
  * Creates a type-safe, decorator-free functional loader for a keyed store slot,
- * with per-entity caching, SWR (`isRefreshing`), and per-entity request cancellation.
+ * with per-entity caching, SWR (`isRefreshing`), per-entity request cancellation,
+ * and automatic cache invalidation via `store.invalidateCacheFor(key, id?)`.
  */
 export function createKeyedLoader<
   TData extends StoreDataShape<TData>,
@@ -394,6 +414,7 @@ export function createKeyedLoader<
 > {
   type TKey = KeyedResourceEntryKey<TData, K>;
   type TValue = KeyedResourceEntryValue<TData, K>;
+  type KeyedRecord = Partial<Record<TKey, ResourceState<TValue>>>;
 
   const strategy = options.strategy ?? "switch";
   const swallowError = options.catchError ?? true;
@@ -405,6 +426,15 @@ export function createKeyedLoader<
   const activeSubs = new Map<TKey, Subscription>();
   const activeSubjects = new Map<TKey, ReplaySubject<TValue>>();
   const seqByKey = new Map<TKey, number>();
+
+  // Hook into store.invalidateCacheFor(key, resourceKey?) so cache entries are cleared without wiping store state.
+  store.onCacheInvalidate?.(key, (event) => {
+    if (event.resourceKey === undefined) {
+      cacheEntries.clear();
+      return;
+    }
+    cacheEntries.delete(event.resourceKey as TKey);
+  });
 
   function resolveCommand(
     resourceKey: TKey,
@@ -424,44 +454,34 @@ export function createKeyedLoader<
   ): void {
     const state = store.get(key)();
     const data =
-      (state.data as KeyedResourceData<TKey, TValue> | undefined) ??
-      createKeyedResourceData<TKey, TValue>();
+      (state.data as KeyedRecord | undefined) ??
+      (createKeyedResourceData<TKey, TValue>() as KeyedRecord);
 
-    const nextIsLoading = {
-      ...data.isLoading,
-      [resourceKey]: false,
-    } as Partial<Record<TKey, boolean>>;
+    const prevEntry = data[resourceKey];
+    const nextEntry: ResourceState<TValue> = {
+      ...prevEntry,
+      isLoading: false,
+      ...(prevEntry?.isRefreshing !== undefined ? { isRefreshing: false } : {}),
+      status: "Error" as const,
+      errors: normalizeError(error),
+    };
 
-    let nextIsRefreshing = data.isRefreshing;
-    if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
-      nextIsRefreshing = {
-        ...nextIsRefreshing,
-        [resourceKey]: false,
-      };
-    }
-
-    const nextData: KeyedResourceData<TKey, TValue> = {
+    const nextData: KeyedRecord = {
       ...data,
-      isLoading: nextIsLoading,
-      ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
-      status: {
-        ...data.status,
-        [resourceKey]: "Error" as const,
-      },
-      errors: {
-        ...data.errors,
-        [resourceKey]: normalizeError(error),
-      },
+      [resourceKey]: nextEntry,
     };
 
     const patch: Partial<ResourceState<unknown>> = {
-      data: nextData,
-      isLoading: isAnyKeyLoading(nextIsLoading),
+      data: nextData as KeyedResourceData<TKey, TValue>,
+      isLoading: isAnyKeyLoading(nextData),
       status: undefined,
       errors: undefined,
     };
-    if (nextIsRefreshing !== undefined || state.isRefreshing !== undefined) {
-      patch.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
+    if (
+      state.isRefreshing !== undefined ||
+      prevEntry?.isRefreshing !== undefined
+    ) {
+      patch.isRefreshing = isAnyKeyRefreshing(nextData);
     }
 
     store.update(key, patch as Partial<TData[K]>, {
@@ -477,7 +497,12 @@ export function createKeyedLoader<
     const existingSub = activeSubs.get(resourceKey);
     const existingSubject = activeSubjects.get(resourceKey);
 
-    if (strategy === "exhaust" && existingSub && !existingSub.closed && existingSubject) {
+    if (
+      strategy === "exhaust" &&
+      existingSub &&
+      !existingSub.closed &&
+      existingSubject
+    ) {
       return existingSubject.asObservable();
     }
 
@@ -549,13 +574,14 @@ export function createKeyedLoader<
     },
     load(resourceKey: TKey, ...rest: TRest): Observable<TValue> {
       const state = store.get(key)();
-      const keyed = state.data as KeyedResourceData<TKey, TValue> | undefined;
+      const keyed = state.data as KeyedRecord | undefined;
       const entry = cacheEntries.get(resourceKey);
       const argsKey = serializeKey(rest);
 
       if (cacheConfig && entry && entry.argsKey === argsKey && keyed) {
-        const entity = keyed.entities[resourceKey];
-        const isSuccess = keyed.status[resourceKey] === "Success";
+        const resourceState = keyed[resourceKey];
+        const entity = resourceState?.data;
+        const isSuccess = resourceState?.status === "Success";
         const age = clock() - entry.timestamp;
         const isExpired =
           cacheConfig.ttl !== CACHE_NO_TIMEOUT && age >= cacheConfig.ttl;
@@ -568,7 +594,7 @@ export function createKeyedLoader<
             return of(entity);
           }
 
-          if (keyed.isRefreshing?.[resourceKey] !== true) {
+          if (resourceState?.isRefreshing !== true) {
             runKeyedFetch(resourceKey, rest, true);
           }
           return of(entity);
@@ -578,10 +604,8 @@ export function createKeyedLoader<
       return runKeyedFetch(resourceKey, rest, false);
     },
     refresh(resourceKey: TKey, ...rest: TRest): Observable<TValue> {
-      const keyed = store.get(key)().data as
-        | KeyedResourceData<TKey, TValue>
-        | undefined;
-      const hasEntity = keyed?.entities[resourceKey] !== undefined;
+      const keyed = store.get(key)().data as KeyedRecord | undefined;
+      const hasEntity = keyed?.[resourceKey]?.data !== undefined;
       return runKeyedFetch(resourceKey, rest, hasEntity);
     },
     cancel(resourceKey?: TKey): void {

@@ -1,17 +1,25 @@
 import { signal, type Signal, WritableSignal } from "@angular/core";
-import { ResourceState } from "@flurryx/core";
+import { ResourceState, type KeyedResourceKey } from "@flurryx/core";
 import type {
   IStore,
   KeyedResourceEntryKey,
   KeyedResourceEntryValue,
   KeyedStoreKey,
+  StoreCacheInvalidateEvent,
   StoreDataShape,
   StoreKey,
   StoreOptions,
   StoreResourceValue,
+  StoreSignal,
   StoreUpdateOptions,
 } from "./types";
-import { selectKeyed, selectResource, type KeyedEntityView, type ResourceView } from "./selectors";
+import { createStoreSignalView } from "./store-signal";
+import {
+  selectKeyed,
+  selectResource,
+  type KeyedEntityView,
+  type ResourceView,
+} from "./selectors";
 import { cloneValue } from "./store-clone";
 import {
   createStoreHistory,
@@ -47,6 +55,13 @@ type UpdateHooksMap = Map<
 
 const updateHooksMap = new WeakMap<object, UpdateHooksMap>();
 
+type CacheInvalidateHooksMap = Map<
+  unknown,
+  Array<(event: { key: string; resourceKey?: KeyedResourceKey }) => void>
+>;
+
+const cacheInvalidateHooksMap = new WeakMap<object, CacheInvalidateHooksMap>();
+
 /**
  * Abstract base class for flurryx stores.
  *
@@ -70,6 +85,7 @@ export abstract class BaseStore<
     string,
     WritableSignal<ResourceState<unknown>>
   >();
+  private readonly signalViews = new Map<string, Signal<unknown>>();
   private readonly storeKeys: readonly StoreKey<TData>[];
   private readonly historyDriver: StoreHistoryDriver<TData>;
 
@@ -78,8 +94,10 @@ export abstract class BaseStore<
     this.historyDriver.restoreStoreAt(index);
 
   /** @inheritDoc */
-  readonly restoreResource = <K extends StoreKey<TData>>(key: K, index?: number): void =>
-    this.historyDriver.restoreResource(key, index);
+  readonly restoreResource = <K extends StoreKey<TData>>(
+    key: K,
+    index?: number
+  ): void => this.historyDriver.restoreResource(key, index);
 
   /** @inheritDoc */
   readonly undo = (): boolean => this.historyDriver.undo();
@@ -102,7 +120,8 @@ export abstract class BaseStore<
   readonly replayDeadLetterCommand = (
     id: number,
     resolver: Parameters<StoreHistoryDriver<TData>["replayDeadLetterCommand"]>[1]
-  ): Promise<boolean> => this.historyDriver.replayDeadLetterCommand(id, resolver);
+  ): Promise<boolean> =>
+    this.historyDriver.replayDeadLetterCommand(id, resolver);
 
   /** @inheritDoc */
   readonly getCurrentIndex = () => this.historyDriver.getCurrentIndex();
@@ -172,6 +191,7 @@ export abstract class BaseStore<
     this.storeKeys = Object.keys(storeEnum) as StoreKey<TData>[];
     this.initializeState();
     updateHooksMap.set(this, new Map());
+    cacheInvalidateHooksMap.set(this, new Map());
 
     const consumer = createStoreMessageConsumer<TData>(
       {
@@ -191,11 +211,12 @@ export abstract class BaseStore<
     this.historyDriver = createStoreHistory<TData>({
       captureSnapshot: () => consumer.createSnapshot(),
       applySnapshot: (snapshot) => consumer.applySnapshot(snapshot),
-      applyKeyUpdate: (key, snapshotState) => consumer.applyKeyUpdate(key, snapshotState),
+      applyKeyUpdate: (key, snapshotState) =>
+        consumer.applyKeyUpdate(key, snapshotState),
       getAllKeys: () => this.storeKeys,
       applyMessage: (message) => consumer.applyMessage(message),
       channel: options?.channel,
-      maxHistory: options?.maxHistory,
+      maxHistory: options?.maxHistory ?? options?.historyLimit,
       hydrate: options?.hydrate,
     });
 
@@ -211,13 +232,29 @@ export abstract class BaseStore<
   }
 
   /**
-   * Returns a **read-only** `Signal` for the given store slot.
+   * Returns a **read-only** `Signal` for the given store slot
+   * (with `.for(id)` per-entry access for keyed slots).
    *
    * @param key - The slot name to read.
    * @returns A `Signal` wrapping the slot's current {@link ResourceState}.
    */
-  get<K extends StoreKey<TData>>(key: K): Signal<TData[K]> {
-    return this.signalsState.get(key.toString()) as unknown as Signal<TData[K]>;
+  get<K extends StoreKey<TData>>(key: K): StoreSignal<TData, K> {
+    const keyString = key.toString();
+    const cachedView = this.signalViews.get(keyString);
+    if (cachedView) {
+      return cachedView as StoreSignal<TData, K>;
+    }
+
+    const rawSignal = this.signalsState.get(keyString) as
+      | Signal<TData[K]>
+      | undefined;
+    if (!rawSignal) {
+      return undefined as unknown as StoreSignal<TData, K>;
+    }
+
+    const signalView = createStoreSignalView<TData, K>(rawSignal);
+    this.signalViews.set(keyString, signalView as Signal<unknown>);
+    return signalView;
   }
 
   /** @inheritDoc */
@@ -272,6 +309,35 @@ export abstract class BaseStore<
           previousState: ResourceState<unknown>
         ) => void
       );
+      if (index > -1) {
+        hooksMap.splice(index, 1);
+      }
+    };
+  }
+
+  /** @inheritDoc */
+  onCacheInvalidate<K extends StoreKey<TData>>(
+    key: K,
+    callback: (event: StoreCacheInvalidateEvent<TData, K>) => void
+  ): () => void {
+    const hooks = cacheInvalidateHooksMap.get(this)!;
+    if (!hooks.has(key)) {
+      hooks.set(key, []);
+    }
+
+    const typedCallback = callback as (event: {
+      key: string;
+      resourceKey?: KeyedResourceKey;
+    }) => void;
+
+    hooks.get(key)!.push(typedCallback);
+
+    return () => {
+      const hooksMap = hooks.get(key);
+      if (!hooksMap) {
+        return;
+      }
+      const index = hooksMap.indexOf(typedCallback);
       if (index > -1) {
         hooksMap.splice(index, 1);
       }
@@ -378,8 +444,8 @@ export abstract class BaseStore<
 
   /**
    * Marks a single entity within a keyed slot as loading.
-   * Clears its status and errors. If the slot data is not yet a {@link KeyedResourceData},
-   * falls back to `startLoading(key)`.
+   * Clears its status and errors. If the keyed slot has not been initialized yet,
+   * this creates the keyed entry as part of the write operation.
    *
    * @param key - The keyed slot name.
    * @param resourceKey - The entity identifier to mark as loading.
@@ -404,6 +470,22 @@ export abstract class BaseStore<
     this.historyDriver.publish(
       createStartKeyedRefreshingMessage<TData, K>(key, resourceKey)
     );
+  }
+
+  /** @inheritDoc */
+  invalidateCacheFor<K extends StoreKey<TData>>(key: K): void;
+
+  /** @inheritDoc */
+  invalidateCacheFor<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey: KeyedResourceKey
+  ): void;
+
+  invalidateCacheFor<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey?: KeyedResourceKey
+  ): void {
+    this.notifyCacheInvalidateHooks(key, resourceKey);
   }
 
   private notifyUpdateHooks<K extends StoreKey<TData>>(
@@ -438,6 +520,43 @@ export abstract class BaseStore<
         throw new AggregateError(
           errors,
           `${errors.length} onUpdate hooks threw for key "${String(key)}"`
+        );
+      });
+    }
+  }
+
+  private notifyCacheInvalidateHooks<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey?: KeyedResourceKey
+  ): void {
+    const hooks = cacheInvalidateHooksMap.get(this);
+    const keyHooks = hooks?.get(key);
+    if (!keyHooks) {
+      return;
+    }
+
+    const event = {
+      key: String(key),
+      resourceKey,
+    };
+    const errors: unknown[] = [];
+
+    keyHooks.forEach((hook) => {
+      try {
+        hook(event);
+      } catch (error: unknown) {
+        errors.push(error);
+      }
+    });
+
+    if (errors.length > 0) {
+      queueMicrotask(() => {
+        if (errors.length === 1) {
+          throw errors[0];
+        }
+        throw new AggregateError(
+          errors,
+          `${errors.length} onCacheInvalidate hooks threw for key "${String(key)}"`
         );
       });
     }

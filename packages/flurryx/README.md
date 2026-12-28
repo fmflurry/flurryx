@@ -18,48 +18,63 @@
 
 **Signal-first reactive state management for Angular.**
 
-flurryx bridges the gap between RxJS async operations and Angular signals. Define a store, pipe your HTTP calls through an operator, read signals in your templates. No actions, no reducers, no effects boilerplate.
+flurryx bridges the gap between RxJS async operations and Angular signals. Define a store, wire requests through functional SWR loaders or RxJS operators, read fine-grained signals in your templates, apply optimistic updates with isolated rollback, persist and hydrate state through message channels, and inspect everything in Redux DevTools. No actions, no reducers, no effects boilerplate.
 
 ```typescript
+import { Component, Injectable, inject } from "@angular/core";
+import { HttpClient } from "@angular/common/http";
+import { Store, createLoader } from "flurryx";
+import { httpErrorNormalizer } from "flurryx/http";
+
 // Store — declare your slots with a single interface
 interface ProductStoreConfig {
   LIST: Product[];
   DETAIL: Product;
 }
-export const ProductStore = Store.for<ProductStoreConfig>().build();
+export const ProductStore = Store.for<ProductStoreConfig>().build({
+  maxHistory: 50,
+});
 
-// Facade
-@Injectable()
+// Facade — functional SWR loader (zero experimentalDecorators required)
+@Injectable({ providedIn: "root" })
 export class ProductFacade {
-  @SkipIfCached("LIST", (i) => i.store)
-  @Loading("LIST", (i) => i.store)
-  loadProducts() {
-    this.http
-      .get<Product[]>("/api/products")
-      .pipe(syncToStore(this.store, "LIST"))
-      .subscribe();
-  }
+  private readonly http = inject(HttpClient);
+  private readonly store = inject(ProductStore);
 
-  // Read signals from the facade
-  getProducts() {
-    return this.store.get("LIST");
-  }
+  readonly listLoader = createLoader(
+    this.store,
+    "LIST",
+    (query = "") => this.http.get<Product[]>(`/api/products?q=${query}`),
+    {
+      cache: { staleTime: 30_000, ttl: 300_000 },
+      strategy: "switch",
+      errorNormalizer: httpErrorNormalizer,
+    }
+  );
 }
 
-// Component — read the facade signal once, use it in the template
+// Component — read fine-grained signals directly in the template
 @Component({
   selector: "app-product-list",
   template: `
-    @if (productsState().isLoading) {
-    <spinner />
-    } @for (product of productsState().data; track product.id) {
-    <product-card [product]="product" />
+    @if (products.isLoading()) {
+      <spinner />
+    }
+    @if (products.isRefreshing()) {
+      <refresh-badge />
+    }
+    @for (product of products.data() ?? []; track product.id) {
+      <product-card [product]="product" />
     }
   `,
 })
 export class ProductListComponent {
   private readonly facade = inject(ProductFacade);
-  readonly productsState = this.facade.getProducts();
+  readonly products = this.facade.listLoader.view;
+
+  constructor() {
+    this.facade.listLoader.load();
+  }
 }
 ```
 
@@ -70,13 +85,16 @@ No `async` pipe. No `subscribe` in templates. No manual unsubscription.
 ## Table of Contents
 
 - [Why flurryx?](#why-flurryx)
-- [Packages](#packages)
 - [How to Install](#how-to-install)
 - [Getting Started](#getting-started)
 - [How to Use](#how-to-use)
   - [ResourceState](#resourcestate)
   - [Store API](#store-api)
   - [Store Creation Styles](#store-creation-styles)
+  - [Store Options, Scoping & SSR](#store-options-scoping--ssr)
+  - [Fine-Grained Selectors](#fine-grained-selectors)
+  - [Functional Loaders (createLoader & createKeyedLoader)](#functional-loaders-createloader--createkeyedloader)
+  - [Optimistic Updates](#optimistic-updates)
   - [syncToStore](#synctostore)
   - [syncToKeyedStore](#synctokeyedstore)
   - [@SkipIfCached](#skipifcached)
@@ -87,9 +105,11 @@ No `async` pipe. No `subscribe` in templates. No manual unsubscription.
 - [Store Mirroring](#store-mirroring)
   - [Builder .mirror()](#builder-mirror)
   - [Builder .mirrorSelf()](#builder-mirrorself)
+  - [Builder .deriveFrom()](#builder-derivefrom)
   - [Builder .mirrorKeyed()](#builder-mirrorkeyed)
   - [mirrorKey](#mirrorkey)
   - [collectKeyed](#collectkeyed)
+- [DevTools (@flurryx/devtools)](#devtools-flurryxdevtools)
 - [Design Decisions](#design-decisions)
 - [Contributing](#contributing)
 - [License](#license)
@@ -100,15 +120,15 @@ No `async` pipe. No `subscribe` in templates. No manual unsubscription.
 
 Angular signals are great for synchronous reactivity, but real applications still need RxJS for HTTP calls, WebSockets, and other async sources. The space between "I fired a request" and "my template shows the result" is where complexity piles up:
 
-| Problem            | Without flurryx                                    | With flurryx                                   |
-| ------------------ | -------------------------------------------------- | ---------------------------------------------- |
-| Loading spinners   | Manual boolean flags, race conditions              | `store.get(key)().isLoading`                   |
-| Error handling     | Scattered `catchError` blocks, inconsistent shapes | Normalized `{ code, message }[]` on every slot |
-| Caching            | Custom `shareReplay` / `BehaviorSubject` wiring    | `@SkipIfCached` decorator, one line            |
-| Duplicate requests | Manual `distinctUntilChanged`, inflight tracking   | `@SkipIfCached` deduplicates while loading     |
-| Keyed resources    | Separate state per ID, boilerplate explosion       | `KeyedResourceData` with per-key loading/error |
-
-flurryx gives you **one fluent builder**, **two RxJS operators**, and **two decorators**. That's the entire API.
+| Problem               | Without flurryx                                    | With flurryx                                                               |
+| --------------------- | -------------------------------------------------- | -------------------------------------------------------------------------- |
+| Loading & SWR         | Manual boolean flags, stale UI flashes             | `view.isLoading()` / `view.isRefreshing()` from `store.select(key)`        |
+| Error handling        | Scattered `catchError` blocks, inconsistent shapes | Normalized `{ code, message }[]` on every slot                             |
+| Caching & race cancel | Custom `shareReplay` / `switchMap` wiring          | `createLoader` / `createKeyedLoader` with SWR & `strategy: 'switch'`       |
+| Optimistic mutations  | Fragile manual snapshots & rollback bugs           | `optimisticUpdate` / `optimisticKeyedUpdate` with isolated rollback        |
+| Keyed resources       | Separate state per ID, boilerplate explosion       | `KeyedResourceData` + `store.selectKeyed(key, idOrSignal)`                 |
+| Persistence & SSR     | Hand-rolled storage sync, SSR state leaks          | `hydrate` with migrations + `provideStoreRegistry()` per-request isolation |
+| Replay & DevTools     | Ad hoc logging, custom inspectors                  | Built-in history, replay, dead letters + `@flurryx/devtools`               |
 
 ---
 
@@ -118,10 +138,25 @@ flurryx gives you **one fluent builder**, **two RxJS operators**, and **two deco
 npm install flurryx
 ```
 
-That's it. The `flurryx` package re-exports everything from the three internal packages (`@flurryx/core`, `@flurryx/store`, `@flurryx/rx`), so every import comes from a single place:
+Optional DevTools package (Chrome Redux DevTools Extension bridge + multi-store inspector):
+
+```bash
+npm install @flurryx/devtools
+```
+
+The `flurryx` package re-exports everything from `@flurryx/core`, `@flurryx/store`, and `@flurryx/rx`, so every runtime import comes from a single place:
 
 ```typescript
-import { Store, syncToStore, SkipIfCached, Loading } from "flurryx";
+import {
+  Store,
+  createLoader,
+  createKeyedLoader,
+  optimisticUpdate,
+  optimisticKeyedUpdate,
+  selectResource,
+  selectKeyed,
+  syncToStore,
+} from "flurryx";
 import type { ResourceState, KeyedResourceData } from "flurryx";
 ```
 
@@ -139,7 +174,7 @@ import { httpErrorNormalizer } from "flurryx/http";
 | `rxjs`            | `>=7`                             |
 | `@angular/common` | optional, only for `flurryx/http` |
 
-> **Note:** Your `tsconfig.json` must include `"experimentalDecorators": true` if you use `@SkipIfCached` or `@Loading`.
+> **Note:** `experimentalDecorators` is **not** required when using `createLoader` / `createKeyedLoader`. You only need `"experimentalDecorators": true` in `tsconfig.json` if you opt into the legacy `@SkipIfCached` or `@Loading` decorators.
 
 <details>
 <summary>Individual packages</summary>
@@ -147,17 +182,18 @@ import { httpErrorNormalizer } from "flurryx/http";
 If you prefer granular control over your dependency tree, the internal packages are published independently:
 
 ```
-@flurryx/core   →  Types, models, utilities             (0 runtime deps)
-@flurryx/store  →  BaseStore with Angular signals        (peer: @angular/core >=17)
-@flurryx/rx     →  RxJS operators + decorators           (peer: rxjs >=7, @angular/core >=17)
+@flurryx/core      →  Types, models, utilities                   (0 runtime deps)
+@flurryx/store     →  Stores, selectors, history, SSR registry   (peer: @angular/core >=17)
+@flurryx/rx        →  Loaders, optimistic updates, operators     (peer: rxjs >=7, @angular/core >=17)
+@flurryx/devtools  →  Redux DevTools bridge & inspector          (peer: @angular/core >=17)
 ```
 
 ```bash
-npm install @flurryx/core @flurryx/store @flurryx/rx
+npm install @flurryx/core @flurryx/store @flurryx/rx @flurryx/devtools
 ```
 
 ```
-@flurryx/core  ←── @flurryx/store
+@flurryx/core  ←── @flurryx/store  ←── @flurryx/devtools
                         ↑
                    @flurryx/rx
 ```
@@ -187,42 +223,29 @@ That's it. The interface is type-only — zero runtime cost. The builder returns
 
 ### Step 2 — Create a facade
 
-The facade owns the store and exposes signals + data-fetching methods.
+The facade owns the store and exposes functional loaders + mutation methods.
 
 ```typescript
 import { Injectable, inject } from "@angular/core";
 import { HttpClient } from "@angular/common/http";
-import { syncToStore, SkipIfCached, Loading } from "flurryx";
+import { createLoader, createKeyedLoader } from "flurryx";
+import { httpErrorNormalizer } from "flurryx/http";
 
-@Injectable()
+@Injectable({ providedIn: "root" })
 export class ProductFacade {
   private readonly http = inject(HttpClient);
-  readonly store = inject(ProductStore);
+  private readonly store = inject(ProductStore);
 
-  getProducts() {
-    return this.store.get("LIST");
-  }
-
-  getProductDetail() {
-    return this.store.get("DETAIL");
-  }
-
-  @SkipIfCached("LIST", (i: ProductFacade) => i.store)
-  @Loading("LIST", (i: ProductFacade) => i.store)
-  loadProducts() {
-    this.http
-      .get<Product[]>("/api/products")
-      .pipe(syncToStore(this.store, "LIST"))
-      .subscribe();
-  }
-
-  @Loading("DETAIL", (i: ProductFacade) => i.store)
-  loadProduct(id: string) {
-    this.http
-      .get<Product>(`/api/products/${id}`)
-      .pipe(syncToStore(this.store, "DETAIL"))
-      .subscribe();
-  }
+  readonly listLoader = createLoader(
+    this.store,
+    "LIST",
+    (query = "") => this.http.get<Product[]>(`/api/products?q=${query}`),
+    {
+      cache: { staleTime: 30_000, ttl: 300_000 },
+      strategy: "switch",
+      errorNormalizer: httpErrorNormalizer,
+    }
+  );
 }
 ```
 
@@ -231,27 +254,31 @@ export class ProductFacade {
 ```typescript
 @Component({
   template: `
-    @if (productsState().isLoading) {
-    <spinner />
-    } @if (productsState().status === 'Success') { @for (product of
-    productsState().data; track product.id) {
-    <product-card [product]="product" />
-    } } @if (productsState().status === 'Error') {
-    <error-banner [errors]="productsState().errors" />
+    @if (products.isLoading()) {
+      <spinner />
+    }
+    @if (products.isRefreshing()) {
+      <refresh-badge />
+    }
+    @if (products.isError()) {
+      <error-banner [errors]="products.errors()" />
+    }
+    @for (product of products.data() ?? []; track product.id) {
+      <product-card [product]="product" />
     }
   `,
 })
 export class ProductListComponent {
   private readonly facade = inject(ProductFacade);
-  readonly productsState = this.facade.getProducts();
+  readonly products = this.facade.listLoader.view;
 
   constructor() {
-    this.facade.loadProducts();
+    this.facade.listLoader.load();
   }
 }
 ```
 
-The component reads signals directly. No `async` pipe, no `subscribe`, no `OnDestroy` cleanup.
+The component reads fine-grained signals directly. No `async` pipe, no `subscribe`, no `OnDestroy` cleanup, and no `experimentalDecorators` required.
 
 ---
 
@@ -264,6 +291,7 @@ The fundamental unit of state. Every store slot holds one:
 ```typescript
 interface ResourceState<T> {
   isLoading?: boolean;
+  isRefreshing?: boolean;
   data?: T;
   status?: "Success" | "Error";
   errors?: Array<{ code: string; message: string }>;
@@ -311,24 +339,29 @@ export const MyStore = Store.for(MyStoreEnum)
 
 Once injected, the store exposes these methods:
 
-| Method                    | Description                                                                           |
-| ------------------------- | ------------------------------------------------------------------------------------- |
-| `get(key)`                | Returns the `Signal` for a slot                                               |
-| `update(key, partial)`    | Merges partial state (immutable spread)                                               |
-| `clear(key)`              | Resets a slot to its initial empty state                                              |
-| `clearAll()`              | Resets every slot in one store                                                        |
-| `clearAllStores()`        | Resets every tracked store instance                                                   |
-| `startLoading(key)`       | Sets `isLoading: true`, clears `status` and `errors`                                  |
-| `stopLoading(key)`        | Sets `isLoading: false`, clears `status` and `errors`                                 |
-| `onUpdate(key, callback)` | Registers a listener fired after `update` or `clear`. Returns an unsubscribe function |
+| Method                         | Description                                                                                      |
+| ------------------------------ | ------------------------------------------------------------------------------------------------ |
+| `get(key)`                     | Returns the read-only `Signal` for a slot                                                        |
+| `select(key)`                  | Returns a fine-grained `ResourceView<T>` (`data`, `isLoading`, `isRefreshing`, `isError`, etc.)  |
+| `selectKeyed(key, idOrSignal)` | Returns a fine-grained `KeyedEntityView<V>` for a static ID or reactive signal/getter            |
+| `update(key, partial, opts?)`  | Merges partial state (immutable spread); optional `{ deadLetter }` metadata                      |
+| `clear(key)`                   | Resets a slot to its initial empty state                                                         |
+| `clearAll()`                   | Resets every slot in one store                                                                   |
+| `clearAllStores()`             | Resets every tracked store instance (browser global; use `STORE_REGISTRY` in SSR)                |
+| `startLoading(key)`            | Sets `isLoading: true`, clears `status` and `errors`                                             |
+| `stopLoading(key)`             | Sets `isLoading: false` (and `isRefreshing: false` if set) without clearing `status` or `errors` |
+| `startRefreshing(key)`         | Sets `isRefreshing: true` while keeping existing `data` intact (SWR)                             |
+| `onUpdate(key, callback)`      | Registers a listener fired after state changes. Returns an unsubscribe function                  |
+| `history` / `messages` / `currentIndex` / `keys` | Reactive metadata `Signal`s for inspectors and DevTools                        |
 
 **Keyed methods** (for `KeyedResourceData` slots):
 
-| Method                                     | Description                            |
-| ------------------------------------------ | -------------------------------------- |
-| `updateKeyedOne(key, resourceKey, entity)` | Merges one entity into a keyed slot    |
-| `clearKeyedOne(key, resourceKey)`          | Removes one entity from a keyed slot   |
-| `startKeyedLoading(key, resourceKey)`      | Sets loading for a single resource key |
+| Method                                     | Description                                                               |
+| ------------------------------------------ | ------------------------------------------------------------------------- |
+| `updateKeyedOne(key, resourceKey, entity)` | Merges one entity into a keyed slot                                       |
+| `clearKeyedOne(key, resourceKey)`          | Removes one entity from a keyed slot                                      |
+| `startKeyedLoading(key, resourceKey)`      | Sets `isLoading: true` for a single resource key                          |
+| `startKeyedRefreshing(key, resourceKey)`   | Sets `isRefreshing: true` for a single resource key while keeping its data |
 
 > Update hooks are stored in a `WeakMap` keyed by store instance, so garbage collection works naturally across multiple store lifetimes.
 
@@ -398,6 +431,67 @@ export const ChatStore = Store.for(ChatStoreEnum)
 ```
 
 The builder only allows keys from the enum, and `.build()` is only available once all keys have been defined.
+
+### Store Options, Scoping & SSR
+
+- **Bounded history & messages**: `.build({ maxHistory: 50, channel: createLocalStorageStoreMessageChannel({ storageKey: 'app.settings', maxMessages: 100 }) })`
+- **Automatic hydration & migrations**: `.build({ channel, hydrate: { version: 2, migrate: (snapshot, version) => snapshot } })`
+- **Component/route scoping**: `.build({ providedIn: null })` + `providers: [provideStore(MyStore)]`
+- **SSR per-request isolation (`@angular/ssr`)**: provide `provideStoreRegistry()` and call `inject(STORE_REGISTRY).clearAll()`
+
+### Fine-Grained Selectors
+
+```typescript
+readonly products = this.store.select("LIST");
+// products.data(), products.isLoading(), products.isRefreshing(), products.isError(), products.errors()
+
+readonly productId = input.required<string>();
+readonly product = this.store.selectKeyed("DETAIL", this.productId);
+// product.entity(), product.isLoading(), product.isRefreshing(), product.errors()
+```
+
+### Functional Loaders (`createLoader` & `createKeyedLoader`)
+
+Recommended for new code — zero `experimentalDecorators`, built-in SWR (`isRefreshing`), and concurrency control (`strategy: 'switch' | 'exhaust' | 'merge'`):
+
+```typescript
+readonly listLoader = createLoader(
+  this.store,
+  "LIST",
+  (query = "") => this.http.get<Product[]>(`/api/products?q=${query}`),
+  {
+    cache: { staleTime: 30_000, ttl: 300_000 },
+    strategy: "switch",
+    errorNormalizer: httpErrorNormalizer,
+  }
+);
+
+readonly detailLoader = createKeyedLoader(
+  this.store,
+  "DETAIL",
+  (id: string) => this.http.get<Product>(`/api/products/${id}`),
+  { cache: { staleTime: 30_000, ttl: 300_000 }, strategy: "switch" }
+);
+```
+
+### Optimistic Updates
+
+Immediate UI updates with isolated rollback on failure (without disturbing concurrent edits to other slots or sibling keys):
+
+```typescript
+await optimisticUpdate(this.store, "LIST", {
+  optimistic: (list = []) => [...list, tempProduct],
+  request: () => this.http.post<Product>("/api/products", payload),
+  mapResponse: (saved, list) =>
+    list.map((p) => (p.id === tempProduct.id ? saved : p)),
+  errorNormalizer: httpErrorNormalizer,
+});
+
+await optimisticKeyedUpdate(this.store, "DETAIL", productId, {
+  optimistic: (prev) => ({ ...prev!, price: newPrice }),
+  request: () => this.http.patch<Product>(`/api/products/${productId}`, { price: newPrice }),
+});
+```
 
 ### syncToStore
 
@@ -609,19 +703,21 @@ export class InvoiceFacade {
 }
 
 // Component
-const data = this.facade.items().data; // KeyedResourceData
-const invoice = data?.entities["inv-123"]; // Invoice | undefined
-const loading = data?.isLoading["inv-123"]; // boolean | undefined
-const errors = data?.errors["inv-123"]; // ResourceErrors | undefined
+const invoiceState = this.facade.items.for("inv-123")(); // ResourceState<Invoice>
+const invoice = invoiceState.data; // Invoice | undefined
+const loading = invoiceState.isLoading; // boolean | undefined
+const refreshing = invoiceState.isRefreshing; // boolean | undefined
+const errors = invoiceState.errors; // ResourceErrors | undefined
 ```
 
 **Utilities:**
 
 ```typescript
 import {
-  createKeyedResourceData, // factory — returns empty { entities: {}, isLoading: {}, ... }
+  createKeyedResourceData, // factory — returns empty {}
   isKeyedResourceData, // type guard
-  isAnyKeyLoading, // (loading: Record) => boolean
+  isAnyKeyLoading, // (data: KeyedResourceData<K, V>) => boolean
+  isAnyKeyRefreshing, // (data?: KeyedResourceData<K, V>) => boolean
 } from "flurryx";
 ```
 
@@ -760,6 +856,27 @@ export const SessionStore = Store.for<SessionStoreConfig>()
 ```
 
 `.mirrorSelf()` is available on all builder styles. For fluent builders, declare both slots first, then chain `.mirrorSelf(sourceKey, targetKey)` before `.build()`.
+
+### Builder .deriveFrom()
+
+Combine multiple slots from one or more source stores into a derived slot with automatic state aggregation and `syncInitial`:
+
+```typescript
+export const DashboardStore = Store.for<DashboardConfig>()
+  .deriveFrom(
+    [
+      [ProjectsStore, "SELECTED_PROJECT"],
+      [TasksStore, "TASKS"],
+    ] as const,
+    "FILTERED_TASKS",
+    {
+      mapData: ([project, tasks]) =>
+        (tasks ?? []).filter((t) => !project || t.projectId === project.id),
+      syncInitial: true,
+    }
+  )
+  .build();
+```
 
 ### Builder .mirrorKeyed()
 
@@ -989,19 +1106,46 @@ export class SessionStore {
 
 ---
 
+## DevTools (`@flurryx/devtools`)
+
+```bash
+npm install @flurryx/devtools
+```
+
+Connect any store to Chrome Redux DevTools Extension in one line (with time-travel support and safe SSR no-op), or build a multi-store inspector with `createStoreDevtools` and `diffSnapshots`:
+
+```typescript
+import { DestroyRef, inject } from "@angular/core";
+import { connectReduxDevTools, createStoreDevtools } from "@flurryx/devtools";
+
+connectReduxDevTools(this.store, {
+  name: "ProductStore",
+  destroyRef: inject(DestroyRef),
+});
+
+const devtools = createStoreDevtools([
+  { name: "Products", store: productStore },
+  { name: "Cart", store: cartStore },
+]);
+const diffs = devtools.diffAt(2);
+const sessionJson = devtools.exportSession();
+```
+
+---
+
 ## Design Decisions
 
 **Why signals instead of BehaviorSubject?**
 Angular signals are synchronous, glitch-free, and template-native. They eliminate the need for `async` pipe, `shareReplay`, and manual unsubscription in components. RxJS stays in the service/facade layer where it belongs — for async operations.
 
 **Why not NgRx / NGXS / Elf?**
-Those are general-purpose state management libraries with actions, reducers, and effects. flurryx solves a narrower problem: the loading/data/error lifecycle of API calls. If your needs are "fetch data, show loading, handle errors, cache results", flurryx is the right size.
+Those are general-purpose state management libraries with actions, reducers, and effects. flurryx solves a narrower problem: the loading/refreshing/data/error lifecycle of async calls. If your needs are "fetch data, show loading or SWR refresh, apply optimistic updates, handle errors, cache results, and inspect history", flurryx is the right size.
 
 **Why `Partial<Record>` instead of `Map` for keyed data?**
 Plain objects work with Angular's change detection and signals out of the box. Maps require additional serialization. This also means zero migration friction.
 
-**Why `experimentalDecorators`?**
-The decorators use TypeScript's legacy decorator syntax. TC39 decorator migration is planned for a future release.
+**Do I need `experimentalDecorators`?**
+No. `createLoader` and `createKeyedLoader` are plain TypeScript functions with full type inference, SWR, and concurrency strategies. Legacy `@SkipIfCached` and `@Loading` decorators remain supported for existing projects that already enable `experimentalDecorators: true`.
 
 **Why tsup instead of ng-packagr?**
 flurryx contains no Angular components, templates, or directives — just TypeScript that calls `signal()` at runtime. Angular Package Format (APF) adds complexity without benefit here. tsup produces ESM + CJS + `.d.ts` in milliseconds.

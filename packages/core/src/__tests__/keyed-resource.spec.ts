@@ -25,30 +25,23 @@ describe('isKeyedResourceData', () => {
     expect(isKeyedResourceData(42)).toBe(false);
   });
 
-  it('should return false for an object missing required fields', () => {
-    expect(isKeyedResourceData({ entities: {} })).toBe(false);
-    expect(
-      isKeyedResourceData({ entities: {}, isLoading: {} })
-    ).toBe(false);
+  it('should return false for arrays or objects with non-ResourceState values', () => {
+    expect(isKeyedResourceData([])).toBe(false);
+    expect(isKeyedResourceData({ a: 'not-a-state' })).toBe(false);
+    expect(isKeyedResourceData({ a: {} })).toBe(false);
+    expect(isKeyedResourceData({ a: { foo: 1 } })).toBe(false);
+    expect(isKeyedResourceData({ a: null })).toBe(false);
   });
 
-  it('should return false if any field is null', () => {
-    expect(
-      isKeyedResourceData({
-        entities: null,
-        isLoading: {},
-        status: {},
-        errors: {},
-      })
-    ).toBe(false);
-  });
-
-  it('should return true for a fully populated keyed resource', () => {
+  it('should return true for a fully populated keyed resource (including isRefreshing)', () => {
     const data = {
-      entities: { '1': 'hello' },
-      isLoading: { '1': false },
-      status: { '1': 'Success' as const },
-      errors: {},
+      '1': {
+        data: 'hello',
+        isLoading: false,
+        isRefreshing: true,
+        status: 'Success' as const,
+        errors: undefined,
+      },
     };
     expect(isKeyedResourceData(data)).toBe(true);
   });
@@ -57,37 +50,46 @@ describe('isKeyedResourceData', () => {
 describe('createKeyedResourceData', () => {
   it('should create an empty keyed resource data structure', () => {
     const data = createKeyedResourceData<string, number>();
-    expect(data).toEqual({
-      entities: {},
-      isLoading: {},
-      status: {},
-      errors: {},
-    });
+    expect(data).toEqual({});
   });
 
   it('should create independent instances', () => {
     const a = createKeyedResourceData();
     const b = createKeyedResourceData();
     expect(a).not.toBe(b);
-    expect(a.entities).not.toBe(b.entities);
   });
 });
 
 describe('isAnyKeyLoading', () => {
-  it('should return false for empty loading map', () => {
+  it('should return false for empty keyed resource data', () => {
     expect(isAnyKeyLoading({})).toBe(false);
   });
 
-  it('should return false when all keys are false', () => {
-    expect(isAnyKeyLoading({ a: false, b: false })).toBe(false);
+  it('should return false when all keys have isLoading false', () => {
+    expect(
+      isAnyKeyLoading({
+        a: { data: 1, isLoading: false, status: 'Success', errors: undefined },
+        b: { data: 2, isLoading: false, status: 'Success', errors: undefined },
+      })
+    ).toBe(false);
   });
 
   it('should return true when at least one key is loading', () => {
-    expect(isAnyKeyLoading({ a: false, b: true })).toBe(true);
+    expect(
+      isAnyKeyLoading({
+        a: { data: 1, isLoading: false, status: 'Success', errors: undefined },
+        b: { data: undefined, isLoading: true, status: undefined, errors: undefined },
+      })
+    ).toBe(true);
   });
 
   it('should return true when all keys are loading', () => {
-    expect(isAnyKeyLoading({ a: true, b: true })).toBe(true);
+    expect(
+      isAnyKeyLoading({
+        a: { data: undefined, isLoading: true, status: undefined, errors: undefined },
+        b: { data: undefined, isLoading: true, status: undefined, errors: undefined },
+      })
+    ).toBe(true);
   });
 });
 
@@ -97,11 +99,21 @@ describe('isAnyKeyRefreshing', () => {
     expect(isAnyKeyRefreshing({})).toBe(false);
   });
 
-  it('should return false when all keys are false', () => {
-    expect(isAnyKeyRefreshing({ a: false, b: false })).toBe(false);
+  it('should return false when all keys have isRefreshing false or undefined', () => {
+    expect(
+      isAnyKeyRefreshing({
+        a: { data: 1, isLoading: false, isRefreshing: false, status: 'Success', errors: undefined },
+        b: { data: 2, isLoading: false, status: 'Success', errors: undefined },
+      })
+    ).toBe(false);
   });
 
   it('should return true when at least one key is refreshing', () => {
-    expect(isAnyKeyRefreshing({ a: false, b: true })).toBe(true);
+    expect(
+      isAnyKeyRefreshing({
+        a: { data: 1, isLoading: false, isRefreshing: false, status: 'Success', errors: undefined },
+        b: { data: 2, isLoading: false, isRefreshing: true, status: 'Success', errors: undefined },
+      })
+    ).toBe(true);
   });
 });

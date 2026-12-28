@@ -86,7 +86,7 @@ export function deriveKey<
   };
 
   if (options.syncInitial) {
-    applyDerived(source.get(sourceKey)());
+    applyDerived(source.get(sourceKey)() as TSource[TSourceKey]);
   }
 
   const cleanup = source.onUpdate(sourceKey, applyDerived);

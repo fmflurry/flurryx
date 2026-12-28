@@ -118,6 +118,18 @@ export type StartKeyedRefreshingStoreMessage<
   };
 }[KeyedStoreKey<TData, TKey>];
 
+/** Legacy/internal message for explicit keyed-slot initialization compatibility. */
+export type EnsureKeyedSlotStoreMessage<
+  TData extends StoreDataShape<TData>,
+  TKey extends StoreKey<TData> = StoreKey<TData>
+> = {
+  readonly [K in KeyedStoreKey<TData, TKey>]: {
+    readonly type: "ensureKeyedSlot";
+    readonly key: K;
+    readonly resourceKey: KeyedResourceEntryKey<TData, K>;
+  };
+}[KeyedStoreKey<TData, TKey>];
+
 /** Discriminated union of all typed store messages published to the broker channel. */
 export type StoreMessage<
   TData extends StoreDataShape<TData>,
@@ -132,7 +144,8 @@ export type StoreMessage<
   | UpdateKeyedOneStoreMessage<TData, TKey>
   | ClearKeyedOneStoreMessage<TData, TKey>
   | StartKeyedLoadingStoreMessage<TData, TKey>
-  | StartKeyedRefreshingStoreMessage<TData, TKey>;
+  | StartKeyedRefreshingStoreMessage<TData, TKey>
+  | EnsureKeyedSlotStoreMessage<TData, TKey>;
 
 /** Full store state captured at a point in time, keyed by slot name. Used by history and time travel. */
 export type StoreSnapshot<

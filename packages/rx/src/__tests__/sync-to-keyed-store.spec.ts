@@ -42,14 +42,27 @@ describe("syncToKeyedStore", () => {
     of(entity).pipe(syncToKeyedStore(store, TestEnum.ITEMS, "1")).subscribe();
 
     const state = store.get(TestEnum.ITEMS)();
-    const data = state.data as KeyedResourceData<
-      string,
-      { id: string; name: string }
-    >;
-    expect(data.entities["1"]).toEqual(entity);
-    expect(data.isLoading["1"]).toBe(false);
-    expect(data.status["1"]).toBe("Success");
+    const item = store.get(TestEnum.ITEMS).for("1")();
+    expect(item.data).toEqual(entity);
+    expect(item.isLoading).toBe(false);
+    expect(item.status).toBe("Success");
     expect(state.isLoading).toBe(false);
+  });
+
+  it("should mark keyed resource as loading on subscribe before emission", () => {
+    const subject = new Subject<{ id: string; name: string }>();
+
+    subject.pipe(syncToKeyedStore(store, TestEnum.ITEMS, "1")).subscribe();
+
+    expect(store.get(TestEnum.ITEMS).for("1")().isLoading).toBe(true);
+    expect(store.get(TestEnum.ITEMS)().isLoading).toBe(true);
+
+    subject.next({ id: "1", name: "Loaded" });
+    expect(store.get(TestEnum.ITEMS).for("1")().isLoading).toBe(false);
+    expect(store.get(TestEnum.ITEMS).for("1")().data).toEqual({
+      id: "1",
+      name: "Loaded",
+    });
   });
 
   it("should update keyed store on error", () => {
@@ -59,16 +72,10 @@ describe("syncToKeyedStore", () => {
       .pipe(syncToKeyedStore(store, TestEnum.ITEMS, "missing"))
       .subscribe({ error: () => {} });
 
-    const state = store.get(TestEnum.ITEMS)();
-    const data = state.data as KeyedResourceData<
-      string,
-      { id: string; name: string }
-    >;
-    expect(data.status["missing"]).toBe("Error");
-    expect(data.isLoading["missing"]).toBe(false);
-    expect(data.errors["missing"]).toEqual([
-      { code: "404", message: "Not found" },
-    ]);
+    const item = store.get(TestEnum.ITEMS).for("missing")();
+    expect(item.status).toBe("Error");
+    expect(item.isLoading).toBe(false);
+    expect(item.errors).toEqual([{ code: "404", message: "Not found" }]);
     expect(store.getDeadLetters()).toMatchObject([
       {
         error: "Not found",
@@ -89,12 +96,10 @@ describe("syncToKeyedStore", () => {
       )
       .subscribe();
 
-    const state = store.get(TestEnum.ITEMS)();
-    const data = state.data as KeyedResourceData<
-      string,
-      { id: string; name: string }
-    >;
-    expect(data.entities["2"]).toEqual({ id: "2", name: "Mapped" });
+    expect(store.get(TestEnum.ITEMS).for("2")().data).toEqual({
+      id: "2",
+      name: "Mapped",
+    });
   });
 
   it("should initialize keyed data if store data is undefined", () => {
@@ -104,12 +109,10 @@ describe("syncToKeyedStore", () => {
       .pipe(syncToKeyedStore(store, TestEnum.ITEMS, "1"))
       .subscribe();
 
-    const state = store.get(TestEnum.ITEMS)();
-    const data = state.data as KeyedResourceData<
-      string,
-      { id: string; name: string }
-    >;
-    expect(data.entities["1"]).toEqual({ id: "1", name: "First" });
+    expect(store.get(TestEnum.ITEMS).for("1")().data).toEqual({
+      id: "1",
+      name: "First",
+    });
   });
 
   it("should call callbackAfterComplete on finalize", () => {
@@ -141,12 +144,7 @@ describe("syncToKeyedStore", () => {
       .subscribe({ error: () => {} });
 
     expect(customNormalizer).toHaveBeenCalled();
-    const state = store.get(TestEnum.ITEMS)();
-    const data = state.data as KeyedResourceData<
-      string,
-      { id: string; name: string }
-    >;
-    expect(data.errors["k1"]).toEqual([
+    expect(store.get(TestEnum.ITEMS).for("k1")().errors).toEqual([
       { code: "KEYED_ERR", message: "keyed error" },
     ]);
   });

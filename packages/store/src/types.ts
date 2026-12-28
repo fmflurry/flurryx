@@ -68,6 +68,42 @@ export type KeyedResourceEntryValue<
   ? TValue
   : never;
 
+/** Accepts either a raw value or a reactive signal that yields that value. */
+export type ValueOrSignal<T> = T | Signal<T>;
+
+/** ResourceState returned for a single keyed entry. */
+export type KeyedResourceState<
+  TData extends StoreDataShape<TData>,
+  K extends KeyedStoreKey<TData>
+> = ResourceState<KeyedResourceEntryValue<TData, K>>;
+
+/** Signal for a keyed store slot that also exposes `.for(...)` per-entry access. */
+export type KeyedStoreSignal<
+  TData extends StoreDataShape<TData>,
+  K extends KeyedStoreKey<TData>
+> = Signal<TData[K]> & {
+  for(
+    resourceKey: ValueOrSignal<KeyedResourceEntryKey<TData, K>>
+  ): Signal<KeyedResourceState<TData, K>>;
+};
+
+/** Conditional signal type returned by `store.get(...)`. */
+export type StoreSignal<
+  TData extends StoreDataShape<TData>,
+  K extends StoreKey<TData>
+> = K extends KeyedStoreKey<TData>
+  ? KeyedStoreSignal<TData, K>
+  : Signal<TData[K]>;
+
+/** Cache invalidation event emitted for a store slot. */
+export interface StoreCacheInvalidateEvent<
+  TData extends StoreDataShape<TData>,
+  K extends StoreKey<TData>
+> {
+  readonly key: K;
+  readonly resourceKey: KeyedResourceKey | undefined;
+}
+
 /**
  * Phantom-typed marker for a store resource slot.
  * Carries type information at compile time with zero runtime cost.
@@ -147,6 +183,10 @@ export interface StoreOptions<
    */
   readonly maxHistory?: number;
   /**
+   * Alias for {@link maxHistory}. When both are provided, `maxHistory` takes precedence.
+   */
+  readonly historyLimit?: number;
+  /**
    * Automatically hydrate store state and history from acknowledged messages
    * already persisted in `channel` when the store is created.
    */
@@ -192,8 +232,8 @@ export interface StoreUpdateOptions {
  * (interface-based, fluent, or enum-constrained builder).
  */
 export interface IStore<TData extends StoreDataShape<TData>> {
-  /** Returns a read-only `Signal` for the given slot. */
-  get<K extends StoreKey<TData>>(key: K): Signal<TData[K]>;
+  /** Returns a read-only `Signal` for the given slot (with `.for(id)` on keyed slots). */
+  get<K extends StoreKey<TData>>(key: K): StoreSignal<TData, K>;
   /** Merges a partial state into the given slot (immutable spread). */
   update<K extends StoreKey<TData>>(
     key: K,
@@ -298,6 +338,13 @@ export interface IStore<TData extends StoreDataShape<TData>> {
     key: K,
     resourceKey: KeyedResourceEntryKey<TData, K>
   ): void;
+  /** Invalidates cached data for a whole store slot without clearing store state. */
+  invalidateCacheFor<K extends StoreKey<TData>>(key: K): void;
+  /** Invalidates cached data for one entity inside a keyed store slot without clearing store state. */
+  invalidateCacheFor<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey: KeyedResourceKey
+  ): void;
   /**
    * Registers a callback invoked whenever the given slot changes.
    * @returns A cleanup function that removes the listener.
@@ -305,6 +352,14 @@ export interface IStore<TData extends StoreDataShape<TData>> {
   onUpdate<K extends StoreKey<TData>>(
     key: K,
     callback: (state: TData[K], previousState: TData[K]) => void
+  ): () => void;
+  /**
+   * Registers a callback invoked whenever cache invalidation is requested for the given slot.
+   * @returns A cleanup function that removes the listener.
+   */
+  onCacheInvalidate<K extends StoreKey<TData>>(
+    key: K,
+    callback: (event: StoreCacheInvalidateEvent<TData, K>) => void
   ): () => void;
 
   /** Reactive signal containing the full history entries. */

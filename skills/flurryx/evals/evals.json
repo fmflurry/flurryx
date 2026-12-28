@@ -1,6 +1,6 @@
 {
   "skill": "flurryx",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "evals": [
     {
       "id": "loader-swr-switch",
@@ -95,6 +95,17 @@
         "Flags @Loading placed above @SkipIfCached as an anti-pattern",
         "Flags unhandled error on .subscribe() without error handler",
         "Recommends createLoader for new code"
+      ]
+    },
+    {
+      "id": "keyed-for-and-cache-invalidation",
+      "prompt": "Read a keyed entity signal using store.get('DETAIL').for(productId) inside an Angular computed() and invalidate its cache without wiping visible UI state when a mutation succeeds.",
+      "expectedApis": ["KeyedResourceData", "invalidateCacheFor", "mirrorKey"],
+      "forbiddenPatterns": ["entities[", "any"],
+      "assertions": [
+        "Uses store.get('DETAIL').for(productId) or store.selectKeyed('DETAIL', productId)",
+        "Uses store.invalidateCacheFor('DETAIL', id) to invalidate cache without clearing visible state",
+        "Understands KeyedResourceData<K, V> is Partial<Record<K, ResourceState<V>>>"
       ]
     }
   ]

@@ -1,4 +1,10 @@
+import type { KeyedResourceKey } from "@flurryx/core";
 import type { IStore, StoreDataShape, StoreKey } from "./types";
+
+interface CacheInvalidationTarget<TData extends StoreDataShape<TData>> {
+  invalidateCacheFor(key: StoreKey<TData>): void;
+  invalidateCacheFor(key: StoreKey<TData>, resourceKey: KeyedResourceKey): void;
+}
 
 /**
  * Options for {@link mirrorKey}.
@@ -6,7 +12,7 @@ import type { IStore, StoreDataShape, StoreKey } from "./types";
 export interface MirrorOptions {
   /**
    * When `true`, immediately copies the source slot's current state into the
-   * target slot if the source already holds data, loading, status, or errors.
+   * target slot if the source already holds data, loading, refreshing, status, or errors.
    * @default false
    */
   syncInitial?: boolean;
@@ -15,17 +21,27 @@ export interface MirrorOptions {
    * automatic cleanup. When provided, the mirror stops when the ref is destroyed.
    */
   destroyRef?: { onDestroy: (fn: () => void) => void };
+  /**
+   * Mirrors updates and cache invalidations in both directions by default (`bidirectional`).
+   * Set to `source-to-target` for one-way mirroring (source → target only).
+   *
+   * @default "bidirectional"
+   */
+  direction?: "source-to-target" | "bidirectional";
 }
 
 /**
- * Mirrors a resource key from a source store to a target store.
- * When the source key updates, the target key is updated with the same state.
+ * Mirrors a resource key between two stores. Bidirectional by default —
+ * when either side updates or invalidates its cache, the other receives the same event.
+ * A guard flag prevents infinite update loops.
+ *
+ * Set `options.direction` to `"source-to-target"` for one-way mirroring.
  *
  * @param source - The store to mirror from
  * @param sourceKey - The key to watch on the source store
  * @param target - The store to mirror to
  * @param targetKeyOrOptions - Either the target key name or options (defaults source key)
- * @param options - Mirror options when a target key is provided
+ * @param options - Mirror options (direction, syncInitial, destroyRef)
  * @returns Cleanup function to stop mirroring
  */
 export function mirrorKey<
@@ -45,11 +61,21 @@ export function mirrorKey<
   const resolvedOptions =
     typeof targetKeyOrOptions === "object" ? targetKeyOrOptions : options;
 
-  const syncState = (state: TSource[StoreKey<TSource>]) => {
-    target.update(
-      resolvedTargetKey,
-      state as unknown as Partial<TTarget[StoreKey<TTarget>]>
-    );
+  const direction = resolvedOptions?.direction ?? "bidirectional";
+
+  let forwarding = false;
+
+  const syncForward = (state: unknown) => {
+    if (forwarding) return;
+    if (direction === "bidirectional") forwarding = true;
+    try {
+      target.update(
+        resolvedTargetKey,
+        state as Partial<TTarget[StoreKey<TTarget>]>
+      );
+    } finally {
+      if (direction === "bidirectional") forwarding = false;
+    }
   };
 
   if (resolvedOptions?.syncInitial) {
@@ -61,11 +87,76 @@ export function mirrorKey<
       initial.status !== undefined ||
       initial.errors !== undefined
     ) {
-      syncState(initial);
+      syncForward(initial);
     }
   }
 
-  const cleanup = source.onUpdate(sourceKey, syncState);
+  // source → target (always)
+  const updateCleanup = source.onUpdate(sourceKey, syncForward);
+
+  const invalidateCleanup = source.onCacheInvalidate(sourceKey, (event) => {
+    if (forwarding) return;
+    if (direction === "bidirectional") forwarding = true;
+    try {
+      const invalidationTarget =
+        target as unknown as CacheInvalidationTarget<TTarget>;
+      if (event.resourceKey === undefined) {
+        invalidationTarget.invalidateCacheFor(resolvedTargetKey);
+        return;
+      }
+      invalidationTarget.invalidateCacheFor(
+        resolvedTargetKey,
+        event.resourceKey
+      );
+    } finally {
+      if (direction === "bidirectional") forwarding = false;
+    }
+  });
+
+  // target → source (bidirectional only)
+  let reverseUpdateCleanup: (() => void) | undefined;
+  let reverseInvalidateCleanup: (() => void) | undefined;
+
+  if (direction === "bidirectional") {
+    reverseUpdateCleanup = target.onUpdate(resolvedTargetKey, (state) => {
+      if (forwarding) return;
+      forwarding = true;
+      try {
+        source.update(
+          sourceKey,
+          state as unknown as Partial<TSource[StoreKey<TSource>]>
+        );
+      } finally {
+        forwarding = false;
+      }
+    });
+
+    reverseInvalidateCleanup = target.onCacheInvalidate(
+      resolvedTargetKey,
+      (event) => {
+        if (forwarding) return;
+        forwarding = true;
+        try {
+          const invalidationTarget =
+            source as unknown as CacheInvalidationTarget<TSource>;
+          if (event.resourceKey === undefined) {
+            invalidationTarget.invalidateCacheFor(sourceKey);
+            return;
+          }
+          invalidationTarget.invalidateCacheFor(sourceKey, event.resourceKey);
+        } finally {
+          forwarding = false;
+        }
+      }
+    );
+  }
+
+  const cleanup = () => {
+    updateCleanup();
+    invalidateCleanup();
+    reverseUpdateCleanup?.();
+    reverseInvalidateCleanup?.();
+  };
 
   if (resolvedOptions?.destroyRef) {
     resolvedOptions.destroyRef.onDestroy(cleanup);

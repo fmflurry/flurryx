@@ -1,6 +1,6 @@
 {
   "name": "@flurryx/devtools",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Time-travel inspector, snapshot diffing, session export, and Redux DevTools bridge for flurryx stores",
   "license": "MIT",
   "type": "module",
@@ -28,8 +28,8 @@
   },
   "sideEffects": false,
   "dependencies": {
-    "@flurryx/core": "1.4.0",
-    "@flurryx/store": "1.4.0"
+    "@flurryx/core": "1.5.0",
+    "@flurryx/store": "1.5.0"
   },
   "peerDependencies": {
     "@angular/core": ">=17.0.0"

@@ -134,44 +134,31 @@ export function selectKeyed<
       ? (resourceKey as () => KeyedResourceEntryKey<TData, K> | undefined)
       : () => resourceKey;
 
-  const getKeyed = ():
-    | KeyedResourceData<
-        KeyedResourceKey,
-        KeyedResourceEntryValue<TData, K>
-      >
-    | undefined =>
-    state().data as
-      | KeyedResourceData<KeyedResourceKey, KeyedResourceEntryValue<TData, K>>
+  const getEntry = ():
+    | ResourceState<KeyedResourceEntryValue<TData, K>>
+    | undefined => {
+    const id = resolveKey();
+    if (id === undefined) {
+      return undefined;
+    }
+    const keyed = state().data as
+      | Partial<
+          Record<
+            KeyedResourceKey,
+            ResourceState<KeyedResourceEntryValue<TData, K>>
+          >
+        >
       | undefined;
+    return keyed?.[id];
+  };
 
   return {
-    entity: computed(() => {
-      const id = resolveKey();
-      return id === undefined ? undefined : getKeyed()?.entities[id];
-    }),
-    isLoading: computed(() => {
-      const id = resolveKey();
-      return id === undefined ? false : getKeyed()?.isLoading[id] === true;
-    }),
-    isRefreshing: computed(() => {
-      const id = resolveKey();
-      return id === undefined ? false : getKeyed()?.isRefreshing?.[id] === true;
-    }),
-    isSuccess: computed(() => {
-      const id = resolveKey();
-      return id === undefined ? false : getKeyed()?.status[id] === "Success";
-    }),
-    isError: computed(() => {
-      const id = resolveKey();
-      return id === undefined ? false : getKeyed()?.status[id] === "Error";
-    }),
-    status: computed(() => {
-      const id = resolveKey();
-      return id === undefined ? undefined : getKeyed()?.status[id];
-    }),
-    errors: computed(() => {
-      const id = resolveKey();
-      return id === undefined ? undefined : getKeyed()?.errors[id];
-    }),
+    entity: computed(() => getEntry()?.data),
+    isLoading: computed(() => getEntry()?.isLoading === true),
+    isRefreshing: computed(() => getEntry()?.isRefreshing === true),
+    isSuccess: computed(() => getEntry()?.status === "Success"),
+    isError: computed(() => getEntry()?.status === "Error"),
+    status: computed(() => getEntry()?.status),
+    errors: computed(() => getEntry()?.errors),
   };
 }

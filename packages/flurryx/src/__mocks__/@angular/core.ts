@@ -23,6 +23,16 @@ export function signal<T>(initialValue: T): WritableSignal<T> {
   return getter;
 }
 
+export function computed<T>(fn: () => T): Signal<T> {
+  return (() => fn()) as Signal<T>;
+}
+
+export class DestroyRef {
+  onDestroy(_fn: () => void): () => void {
+    return () => {};
+  }
+}
+
 export class InjectionToken<T> {
   constructor(
     public readonly description: string,

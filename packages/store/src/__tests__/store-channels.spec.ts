@@ -210,17 +210,11 @@ describe("stale nextId correction", () => {
     // Read raw storage, tamper with nextId to make it stale
     const raw = storage.getItem("stale-test")!;
     const parsed = JSON.parse(raw) as {
-      __flurryxType: string;
-      entries: [string, unknown][];
+      nextId: number;
+      messages: unknown[];
     };
 
-    // Find the nextId entry and set it to 1 (stale)
-    const nextIdEntry = parsed.entries.find(
-      ([key]: [string, unknown]) => key === "nextId"
-    );
-    if (nextIdEntry) {
-      nextIdEntry[1] = 1;
-    }
+    parsed.nextId = 1;
     storage.setItem("stale-test", JSON.stringify(parsed));
 
     // Create a new channel — normalizeStoreMessageChannelState should correct nextId
@@ -232,6 +226,129 @@ describe("stale nextId correction", () => {
     const newRecord = channel.publish(createUpdateMessage(["third"]));
     // The new message id should be higher than existing message ids
     expect(newRecord.id).toBeGreaterThanOrEqual(3);
+  });
+
+  it("deserializes legacy tagged object/array payloads for backward compatibility", () => {
+    const storage = new MemoryStorage();
+    const legacyPayload = {
+      __flurryxType: "object",
+      entries: [
+        ["nextId", 2],
+        [
+          "messages",
+          {
+            __flurryxType: "array",
+            values: [
+              {
+                __flurryxType: "object",
+                entries: [
+                  ["id", 1],
+                  [
+                    "message",
+                    {
+                      __flurryxType: "object",
+                      entries: [
+                        ["type", "update"],
+                        ["key", "ITEMS"],
+                        [
+                          "state",
+                          {
+                            __flurryxType: "object",
+                            entries: [
+                              [
+                                "data",
+                                { __flurryxType: "array", values: ["legacy"] },
+                              ],
+                              ["status", "Success"],
+                            ],
+                          },
+                        ],
+                      ],
+                    },
+                  ],
+                  ["status", "acknowledged"],
+                  ["attempts", 1],
+                  ["createdAt", 1000],
+                  ["lastAttemptedAt", 1000],
+                  ["acknowledgedAt", 1000],
+                  ["error", null],
+                  ["deadLetter", null],
+                ],
+              },
+            ],
+          },
+        ],
+      ],
+    };
+    storage.setItem("legacy-key", JSON.stringify(legacyPayload));
+
+    const channel = createStorageStoreMessageChannel<TestStoreData>({
+      storage,
+      storageKey: "legacy-key",
+    });
+
+    const messages = channel.getMessages();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.id).toBe(1);
+    expect(messages[0]!.message).toEqual({
+      type: "update",
+      key: "ITEMS",
+      state: { data: ["legacy"], status: "Success" },
+    });
+  });
+
+  it("evicts oldest messages when maxMessages is configured", () => {
+    const memChannel = createInMemoryStoreMessageChannel<TestStoreData>({
+      maxMessages: 2,
+    });
+    memChannel.publish(createUpdateMessage(["1"]));
+    memChannel.publish(createUpdateMessage(["2"]));
+    memChannel.publish(createUpdateMessage(["3"]));
+
+    expect(memChannel.getMessages().map((m) => m.id)).toEqual([2, 3]);
+    expect(memChannel.getMessage(1)).toBeUndefined();
+
+    const storage = new MemoryStorage();
+    const storageChannel = createStorageStoreMessageChannel<TestStoreData>({
+      storage,
+      storageKey: "bounded-storage",
+      maxMessages: 2,
+    });
+    storageChannel.publish(createUpdateMessage(["1"]));
+    storageChannel.publish(createUpdateMessage(["2"]));
+    storageChannel.publish(createUpdateMessage(["3"]));
+
+    expect(storageChannel.getMessages().map((m) => m.id)).toEqual([2, 3]);
+    expect(storageChannel.getMessage(1)).toBeUndefined();
+  });
+
+  it("round-trips objects containing a literal __flurryxType property", () => {
+    interface MetaStoreData {
+      META: ResourceState<{ __flurryxType: string; value: number }>;
+    }
+    const storage = new MemoryStorage();
+    const channel = createStorageStoreMessageChannel<MetaStoreData>({
+      storage,
+      storageKey: "escape-test",
+    });
+
+    channel.publish({
+      type: "update",
+      key: "META",
+      state: {
+        data: { __flurryxType: "custom", value: 42 },
+        status: "Success",
+      },
+    });
+
+    const freshChannel = createStorageStoreMessageChannel<MetaStoreData>({
+      storage,
+      storageKey: "escape-test",
+    });
+    const [record] = freshChannel.getMessages();
+    expect(
+      (record!.message as { state: { data: unknown } }).state.data
+    ).toEqual({ __flurryxType: "custom", value: 42 });
   });
 
   it("handles empty messages array gracefully", () => {

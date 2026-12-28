@@ -5,6 +5,7 @@ import {
   isKeyedResourceData,
   createKeyedResourceData,
   isAnyKeyLoading,
+  isAnyKeyRefreshing,
 } from "@flurryx/core";
 import type { StoreDataShape, StoreKey, StoreUpdateOptions } from "./types";
 import type { StoreMessage, StoreSnapshot } from "./store-messages";
@@ -64,6 +65,12 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
   signals: SignalAccessor<TData>,
   notifier: StoreNotifier<TData>
 ): StoreMessageConsumer<TData> {
+  // Structural sharing cache for snapshots: tracks the last signal reference
+  // captured per key and its immutable cloned snapshot state so unchanged slots
+  // are reused in O(1) instead of deep-cloning the entire store on every write.
+  const lastCapturedSignalRef = new Map<StoreKey<TData>, ResourceState<unknown>>();
+  const lastCapturedClone = new Map<StoreKey<TData>, ResourceState<unknown>>();
+
   function applyUpdate<K extends StoreKey<TData>>(
     key: K,
     newState: Partial<TData[K]>,
@@ -125,11 +132,30 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
   function applyStopLoading<K extends StoreKey<TData>>(key: K): boolean {
     const sig = signals.getOrCreate(key);
     const previousState = sig();
+    sig.update((state) => {
+      const next = {
+        ...state,
+        isLoading: false,
+      } as TData[K];
+      if (state.isRefreshing !== undefined) {
+        next.isRefreshing = false;
+      }
+      return next;
+    });
+
+    const nextState = sig();
+    notifier.notify(key, nextState, previousState);
+    return true;
+  }
+
+  function applyStartRefreshing<K extends StoreKey<TData>>(key: K): boolean {
+    const sig = signals.getOrCreate(key);
+    const previousState = sig();
     sig.update(
       (state) =>
         ({
           ...state,
-          isLoading: false,
+          isRefreshing: true,
         } as TData[K])
     );
 
@@ -149,23 +175,37 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
       ? state.data
       : createKeyedResourceData();
 
-    const nextErrors = { ...data.errors };
-    delete nextErrors[resourceKey];
+    let nextErrors = data.errors;
+    if (resourceKey in data.errors) {
+      nextErrors = { ...data.errors };
+      delete nextErrors[resourceKey];
+    }
+
+    let nextIsRefreshing = data.isRefreshing;
+    if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
+      nextIsRefreshing = { ...nextIsRefreshing, [resourceKey]: false };
+    }
 
     const nextData = {
       ...data,
       entities: { ...data.entities, [resourceKey]: entity },
       isLoading: { ...data.isLoading, [resourceKey]: false },
+      ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
       status: { ...data.status, [resourceKey]: "Success" as const },
       errors: nextErrors,
     };
 
-    return applyUpdate(key, {
+    const patch: Partial<ResourceState<unknown>> = {
       data: nextData as unknown,
       isLoading: isAnyKeyLoading(nextData.isLoading),
       status: undefined,
       errors: undefined,
-    } as Partial<TData[K]>);
+    };
+    if (nextIsRefreshing !== undefined || state.isRefreshing !== undefined) {
+      patch.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
+    }
+
+    return applyUpdate(key, patch as Partial<TData[K]>);
   }
 
   function applyClearKeyedOne<K extends StoreKey<TData>>(
@@ -181,36 +221,58 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
 
     const data = state.data;
 
-    const nextEntities = { ...data.entities };
-    delete nextEntities[resourceKey];
+    let nextEntities = data.entities;
+    if (resourceKey in data.entities) {
+      nextEntities = { ...data.entities };
+      delete nextEntities[resourceKey];
+    }
 
-    const nextIsLoading = { ...data.isLoading };
-    delete nextIsLoading[resourceKey];
+    let nextIsLoading = data.isLoading;
+    if (resourceKey in data.isLoading) {
+      nextIsLoading = { ...data.isLoading };
+      delete nextIsLoading[resourceKey];
+    }
 
-    const nextStatus = { ...data.status };
-    delete nextStatus[resourceKey];
+    let nextIsRefreshing = data.isRefreshing;
+    if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
+      nextIsRefreshing = { ...nextIsRefreshing };
+      delete nextIsRefreshing[resourceKey];
+    }
 
-    const nextErrors = { ...data.errors };
-    delete nextErrors[resourceKey];
+    let nextStatus = data.status;
+    if (resourceKey in data.status) {
+      nextStatus = { ...data.status };
+      delete nextStatus[resourceKey];
+    }
+
+    let nextErrors = data.errors;
+    if (resourceKey in data.errors) {
+      nextErrors = { ...data.errors };
+      delete nextErrors[resourceKey];
+    }
 
     const nextData = {
       ...data,
       entities: nextEntities,
       isLoading: nextIsLoading,
+      ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
       status: nextStatus,
       errors: nextErrors,
     };
 
-    sig.update(
-      (prev) =>
-        ({
-          ...prev,
-          data: nextData as unknown,
-          status: undefined,
-          isLoading: isAnyKeyLoading(nextIsLoading),
-          errors: undefined,
-        } as TData[K])
-    );
+    sig.update((prev) => {
+      const next = {
+        ...prev,
+        data: nextData as unknown,
+        status: undefined,
+        isLoading: isAnyKeyLoading(nextIsLoading),
+        errors: undefined,
+      } as TData[K];
+      if (nextIsRefreshing !== undefined || prev.isRefreshing !== undefined) {
+        next.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
+      }
+      return next;
+    });
 
     const updatedState = sig();
     notifier.notify(key, updatedState, previousState);
@@ -235,11 +297,17 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
       [resourceKey]: true,
     } as typeof data.isLoading;
 
-    const nextStatus: typeof data.status = { ...data.status };
-    delete nextStatus[resourceKey];
+    let nextStatus = data.status;
+    if (resourceKey in data.status) {
+      nextStatus = { ...data.status };
+      delete nextStatus[resourceKey];
+    }
 
-    const nextErrors: typeof data.errors = { ...data.errors };
-    delete nextErrors[resourceKey];
+    let nextErrors = data.errors;
+    if (resourceKey in data.errors) {
+      nextErrors = { ...data.errors };
+      delete nextErrors[resourceKey];
+    }
 
     const nextData = {
       ...data,
@@ -264,6 +332,43 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
     return true;
   }
 
+  function applyStartKeyedRefreshing<K extends StoreKey<TData>>(
+    key: K,
+    resourceKey: KeyedResourceKey
+  ): boolean {
+    const sig = signals.getOrCreate(key);
+    const state = sig();
+    if (!isKeyedResourceData(state.data)) {
+      return applyStartRefreshing(key);
+    }
+
+    const previousState = state as TData[K];
+    const data = state.data;
+
+    const nextIsRefreshing = {
+      ...(data.isRefreshing ?? {}),
+      [resourceKey]: true,
+    };
+
+    const nextData = {
+      ...data,
+      isRefreshing: nextIsRefreshing,
+    };
+
+    sig.update(
+      (previous) =>
+        ({
+          ...previous,
+          data: nextData,
+          isRefreshing: true,
+        } as TData[K])
+    );
+
+    const updatedState = sig();
+    notifier.notify(key, updatedState, previousState);
+    return true;
+  }
+
   function applyMessage(message: StoreMessage<TData>): boolean {
     switch (message.type) {
       case "update":
@@ -276,6 +381,8 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
         return applyStartLoading(message.key);
       case "stopLoading":
         return applyStopLoading(message.key);
+      case "startRefreshing":
+        return applyStartRefreshing(message.key);
       case "updateKeyedOne":
         return applyUpdateKeyedOne(
           message.key,
@@ -286,6 +393,8 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
         return applyClearKeyedOne(message.key, message.resourceKey);
       case "startKeyedLoading":
         return applyStartKeyedLoading(message.key, message.resourceKey);
+      case "startKeyedRefreshing":
+        return applyStartKeyedRefreshing(message.key, message.resourceKey);
     }
   }
 
@@ -302,16 +411,27 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
         snapshot[key] ?? (createDefaultState() as TData[typeof key]);
 
       applyUpdate(key, createSnapshotRestorePatch(sig(), snapshotState), true);
+      lastCapturedSignalRef.set(key, sig());
+      lastCapturedClone.set(key, snapshotState);
     });
   }
 
   function captureSnapshot(): StoreSnapshot<TData> {
-    const entries = Array.from(signals.getAllKeys()).map((key) => [
-      key,
-      cloneValue(signals.getOrCreate(key)()),
-    ]);
+    const snapshot: Record<string, ResourceState<unknown>> = {};
 
-    return Object.fromEntries(entries) as StoreSnapshot<TData>;
+    for (const key of signals.getAllKeys()) {
+      const currentState = signals.getOrCreate(key)();
+      if (lastCapturedSignalRef.get(key) === currentState) {
+        snapshot[key] = lastCapturedClone.get(key)!;
+      } else {
+        const cloned = cloneValue(currentState);
+        lastCapturedSignalRef.set(key, currentState);
+        lastCapturedClone.set(key, cloned);
+        snapshot[key] = cloned;
+      }
+    }
+
+    return snapshot as StoreSnapshot<TData>;
   }
 
   function applyKeyUpdate<K extends StoreKey<TData>>(
@@ -322,6 +442,8 @@ export function createStoreMessageConsumer<TData extends StoreDataShape<TData>>(
     const currentState = sig();
     const patch = createSnapshotRestorePatch(currentState, snapshotState);
     applyUpdate(key, patch, true);
+    lastCapturedSignalRef.set(key, sig());
+    lastCapturedClone.set(key, snapshotState);
   }
 
   return {
@@ -379,6 +501,13 @@ export function createStopLoadingMessage<
   return { type: "stopLoading", key } as StoreMessage<TData>;
 }
 
+export function createStartRefreshingMessage<
+  TData extends StoreDataShape<TData>,
+  K extends StoreKey<TData>
+>(key: K): StoreMessage<TData> {
+  return { type: "startRefreshing", key } as StoreMessage<TData>;
+}
+
 export function createUpdateKeyedOneMessage<
   TData extends StoreDataShape<TData>,
   K extends StoreKey<TData>
@@ -408,6 +537,17 @@ export function createStartKeyedLoadingMessage<
 >(key: K, resourceKey: KeyedResourceKey): StoreMessage<TData> {
   return {
     type: "startKeyedLoading",
+    key,
+    resourceKey,
+  } as unknown as StoreMessage<TData>;
+}
+
+export function createStartKeyedRefreshingMessage<
+  TData extends StoreDataShape<TData>,
+  K extends StoreKey<TData>
+>(key: K, resourceKey: KeyedResourceKey): StoreMessage<TData> {
+  return {
+    type: "startKeyedRefreshing",
     key,
     resourceKey,
   } as unknown as StoreMessage<TData>;

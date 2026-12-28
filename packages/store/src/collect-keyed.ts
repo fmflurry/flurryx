@@ -18,6 +18,11 @@ export interface CollectKeyedOptions<TEntity> {
    */
   extractId: (data: TEntity | undefined) => KeyedResourceKey | undefined;
   /**
+   * When `true`, immediately processes the source slot's current state upon wiring.
+   * @default false
+   */
+  syncInitial?: boolean;
+  /**
    * Angular `DestroyRef` (or any object with an `onDestroy` method) for
    * automatic cleanup. When provided, collection stops when the ref is destroyed.
    */
@@ -66,7 +71,7 @@ export function collectKeyed<
 
   let previousId: KeyedResourceKey | undefined;
 
-  const cleanup = source.onUpdate(sourceKey, (state) => {
+  const processState = (state: TSource[StoreKey<TSource>]) => {
     const resourceState = state as ResourceState<TEntity>;
     const currentId = resolvedOptions.extractId(resourceState.data);
     const currentTarget = target.get(resolvedTargetKey)();
@@ -170,7 +175,13 @@ export function collectKeyed<
 
       previousId = currentId;
     }
-  });
+  };
+
+  if (resolvedOptions?.syncInitial) {
+    processState(source.get(sourceKey)());
+  }
+
+  const cleanup = source.onUpdate(sourceKey, processState);
 
   if (resolvedOptions?.destroyRef) {
     resolvedOptions.destroyRef.onDestroy(cleanup);

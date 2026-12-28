@@ -42,6 +42,8 @@ export interface KeyedResourceData<TKey extends KeyedResourceKey, TValue> {
   entities: Partial<Record<TKey, TValue>>;
   /** Map of entity ID → whether that entity is currently loading. */
   isLoading: Partial<Record<TKey, boolean>>;
+  /** Map of entity ID → whether that entity is revalidating in the background (SWR). */
+  isRefreshing?: Partial<Record<TKey, boolean>>;
   /** Map of entity ID → resource status (`'Success'` or `'Error'`). */
   status: Partial<Record<TKey, ResourceStatus>>;
   /** Map of entity ID → error array for that entity. */
@@ -124,5 +126,36 @@ export function createKeyedResourceData<
 export function isAnyKeyLoading<TKey extends KeyedResourceKey>(
   loading: Partial<Record<TKey, boolean>>
 ): boolean {
-  return Object.values(loading).some((value) => value === true);
+  for (const key in loading) {
+    if (
+      Object.prototype.hasOwnProperty.call(loading, key) &&
+      loading[key as TKey] === true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether any entity in a keyed refreshing map is currently revalidating in the background.
+ *
+ * @param refreshing - The optional `isRefreshing` map from a {@link KeyedResourceData}.
+ * @returns `true` if at least one key has a value of `true`.
+ */
+export function isAnyKeyRefreshing<TKey extends KeyedResourceKey>(
+  refreshing?: Partial<Record<TKey, boolean>>
+): boolean {
+  if (!refreshing) {
+    return false;
+  }
+  for (const key in refreshing) {
+    if (
+      Object.prototype.hasOwnProperty.call(refreshing, key) &&
+      refreshing[key as TKey] === true
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

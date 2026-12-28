@@ -3,6 +3,7 @@ import {
   isKeyedResourceData,
   createKeyedResourceData,
   isAnyKeyLoading,
+  isAnyKeyRefreshing,
 } from '../keyed-resource';
 
 describe('isKeyedResourceData', () => {
@@ -87,5 +88,20 @@ describe('isAnyKeyLoading', () => {
 
   it('should return true when all keys are loading', () => {
     expect(isAnyKeyLoading({ a: true, b: true })).toBe(true);
+  });
+});
+
+describe('isAnyKeyRefreshing', () => {
+  it('should return false for undefined or empty map', () => {
+    expect(isAnyKeyRefreshing(undefined)).toBe(false);
+    expect(isAnyKeyRefreshing({})).toBe(false);
+  });
+
+  it('should return false when all keys are false', () => {
+    expect(isAnyKeyRefreshing({ a: false, b: false })).toBe(false);
+  });
+
+  it('should return true when at least one key is refreshing', () => {
+    expect(isAnyKeyRefreshing({ a: false, b: true })).toBe(true);
   });
 });

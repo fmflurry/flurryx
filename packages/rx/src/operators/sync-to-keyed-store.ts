@@ -1,8 +1,16 @@
 import { finalize, Observable, take, tap } from "rxjs";
-import type { BaseStore, IStore } from "@flurryx/store";
+import type {
+  BaseStore,
+  IStore,
+  KeyedResourceEntryKey,
+  KeyedResourceEntryValue,
+  KeyedStoreKey,
+  StoreDataShape,
+} from "@flurryx/store";
 import {
   createKeyedResourceData,
   isAnyKeyLoading,
+  isAnyKeyRefreshing,
   type KeyedResourceData,
   type KeyedResourceKey,
   type ResourceErrors,
@@ -55,6 +63,9 @@ function withoutKey<TKey extends KeyedResourceKey, TValue>(
   record: Partial<Record<TKey, TValue>>,
   key: TKey
 ): Partial<Record<TKey, TValue>> {
+  if (!(key in record)) {
+    return record;
+  }
   const next: Partial<Record<TKey, TValue>> = {
     ...record,
   };
@@ -95,16 +106,37 @@ function withoutKey<TKey extends KeyedResourceKey, TValue>(
  */
 export function syncToKeyedStore<
   TEnum extends Record<string, string | number>,
-  TData extends { [K in keyof TEnum]: ResourceState<unknown> },
-  TStoreKey extends keyof TData,
-  TKey extends KeyedResourceKey,
-  TValue,
-  R = TValue
+  TData extends StoreDataShape<TData> & {
+    [K in keyof TEnum]: ResourceState<unknown>;
+  },
+  TStoreKey extends KeyedStoreKey<TData>
 >(
   store: BaseStore<TEnum, TData>,
   storeKey: TStoreKey,
-  resourceKey: TKey,
-  options?: SyncToKeyedStoreOptions<R, TValue>
+  resourceKey: KeyedResourceEntryKey<TData, TStoreKey>,
+  options?: SyncToStoreOptions & { mapResponse?: undefined }
+): <R extends KeyedResourceEntryValue<TData, TStoreKey>>(
+  source: Observable<R>
+) => Observable<R>;
+
+/** @inheritDoc */
+export function syncToKeyedStore<
+  TEnum extends Record<string, string | number>,
+  TData extends StoreDataShape<TData> & {
+    [K in keyof TEnum]: ResourceState<unknown>;
+  },
+  TStoreKey extends KeyedStoreKey<TData>,
+  R
+>(
+  store: BaseStore<TEnum, TData>,
+  storeKey: TStoreKey,
+  resourceKey: KeyedResourceEntryKey<TData, TStoreKey>,
+  options: SyncToKeyedStoreOptions<
+    R,
+    KeyedResourceEntryValue<TData, TStoreKey>
+  > & {
+    mapResponse: (response: R) => KeyedResourceEntryValue<TData, TStoreKey>;
+  }
 ): (source: Observable<R>) => Observable<R>;
 
 /**
@@ -121,9 +153,6 @@ export function syncToKeyedStore<
  *
  * @template TData - Store data shape.
  * @template TStoreKey - Store key whose value is a keyed `ResourceState`.
- * @template TKey - Entity key inside the keyed resource map.
- * @template TValue - Entity type stored in the keyed slot.
- * @template R - Raw Observable emission type.
  * @param store - The target Flurryx store instance.
  * @param storeKey - The keyed resource slot to update.
  * @param resourceKey - The entity identifier inside the keyed slot.
@@ -131,36 +160,52 @@ export function syncToKeyedStore<
  * @returns An RxJS operator function that syncs source emissions into the keyed store slot.
  */
 export function syncToKeyedStore<
-  TData extends { [K in keyof TData]: ResourceState<unknown> },
-  TStoreKey extends keyof TData,
-  TKey extends KeyedResourceKey,
-  TValue,
-  R = TValue
+  TData extends StoreDataShape<TData>,
+  TStoreKey extends KeyedStoreKey<TData>
 >(
   store: IStore<TData>,
   storeKey: TStoreKey,
-  resourceKey: TKey,
-  options?: SyncToKeyedStoreOptions<R, TValue>
+  resourceKey: KeyedResourceEntryKey<TData, TStoreKey>,
+  options?: SyncToStoreOptions & { mapResponse?: undefined }
+): <R extends KeyedResourceEntryValue<TData, TStoreKey>>(
+  source: Observable<R>
+) => Observable<R>;
+
+/** @inheritDoc */
+export function syncToKeyedStore<
+  TData extends StoreDataShape<TData>,
+  TStoreKey extends KeyedStoreKey<TData>,
+  R
+>(
+  store: IStore<TData>,
+  storeKey: TStoreKey,
+  resourceKey: KeyedResourceEntryKey<TData, TStoreKey>,
+  options: SyncToKeyedStoreOptions<
+    R,
+    KeyedResourceEntryValue<TData, TStoreKey>
+  > & {
+    mapResponse: (response: R) => KeyedResourceEntryValue<TData, TStoreKey>;
+  }
 ): (source: Observable<R>) => Observable<R>;
 
 export function syncToKeyedStore(
   store: unknown,
   storeKey: PropertyKey,
   resourceKey: KeyedResourceKey,
-  options: SyncToKeyedStoreOptions<unknown, unknown> = {
-    completeOnFirstEmission: true,
-  }
+  options: SyncToKeyedStoreOptions<never, unknown> = {}
 ) {
-  const { completeOnFirstEmission, callbackAfterComplete, mapResponse } =
-    options;
+  const { callbackAfterComplete, mapResponse } = options;
+  const completeOnFirstEmission = options.completeOnFirstEmission ?? true;
   const normalizeError = options.errorNormalizer ?? defaultErrorNormalizer;
   const syncStore = store as SyncToKeyedStoreRuntimeStore;
 
-  return (source: Observable<unknown>) => {
+  return <R>(source: Observable<R>): Observable<R> => {
     let pipeline = source.pipe(
       tap({
-        next: (response: unknown) => {
-          const value = mapResponse ? mapResponse(response) : response;
+        next: (response: R) => {
+          const value = mapResponse
+            ? (mapResponse as (input: R) => unknown)(response)
+            : response;
 
           const storeSignal = syncStore.get(storeKey);
           const state = storeSignal();
@@ -174,6 +219,14 @@ export function syncToKeyedStore(
             ...data.isLoading,
             [resourceKey]: false,
           } as Partial<Record<KeyedResourceKey, boolean>>;
+
+          let nextIsRefreshing = data.isRefreshing;
+          if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
+            nextIsRefreshing = {
+              ...nextIsRefreshing,
+              [resourceKey]: false,
+            };
+          }
 
           const nextStatus: Partial<Record<KeyedResourceKey, ResourceStatus>> =
             {
@@ -188,16 +241,22 @@ export function syncToKeyedStore(
               [resourceKey]: value,
             } as Partial<Record<KeyedResourceKey, unknown>>,
             isLoading: nextIsLoading,
+            ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
             status: nextStatus,
             errors: withoutKey(data.errors, resourceKey),
           };
 
-          syncStore.update(storeKey, {
+          const patch: Partial<ResourceState<unknown>> = {
             data: nextData,
             isLoading: isAnyKeyLoading(nextIsLoading),
             status: undefined,
             errors: undefined,
-          });
+          };
+          if (nextIsRefreshing !== undefined || state.isRefreshing !== undefined) {
+            patch.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
+          }
+
+          syncStore.update(storeKey, patch);
         },
         error: (error: unknown) => {
           const storeSignal = syncStore.get(storeKey);
@@ -212,6 +271,14 @@ export function syncToKeyedStore(
             ...data.isLoading,
             [resourceKey]: false,
           } as Partial<Record<KeyedResourceKey, boolean>>;
+
+          let nextIsRefreshing = data.isRefreshing;
+          if (nextIsRefreshing && resourceKey in nextIsRefreshing) {
+            nextIsRefreshing = {
+              ...nextIsRefreshing,
+              [resourceKey]: false,
+            };
+          }
 
           const nextStatus: Partial<Record<KeyedResourceKey, ResourceStatus>> =
             {
@@ -228,16 +295,22 @@ export function syncToKeyedStore(
           const nextData: KeyedResourceData<KeyedResourceKey, unknown> = {
             ...data,
             isLoading: nextIsLoading,
+            ...(nextIsRefreshing ? { isRefreshing: nextIsRefreshing } : {}),
             status: nextStatus,
             errors: nextErrors,
           };
 
-          syncStore.update(storeKey, {
+          const patch: Partial<ResourceState<unknown>> = {
             data: nextData,
             isLoading: isAnyKeyLoading(nextIsLoading),
             status: undefined,
             errors: undefined,
-          }, {
+          };
+          if (nextIsRefreshing !== undefined || state.isRefreshing !== undefined) {
+            patch.isRefreshing = isAnyKeyRefreshing(nextIsRefreshing);
+          }
+
+          syncStore.update(storeKey, patch, {
             deadLetter: createDeadLetterMeta(error, options.deadLetterCommand),
           });
         },

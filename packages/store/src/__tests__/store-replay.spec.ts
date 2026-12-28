@@ -1192,4 +1192,47 @@ describe("built-in store broker integration", () => {
     expect(store.getMessages()).toHaveLength(1);
     expect(store.getMessages()[0]?.status).toBe("acknowledged");
   });
+
+  it("bounds history length and re-indexes entries when maxHistory is configured", () => {
+    const token = Store.for<IntegrationStoreConfig>().build({
+      maxHistory: 3,
+    });
+    const store = createFromToken(token);
+
+    store.update("MESSAGES", { data: ["1"], status: "Success" });
+    store.update("MESSAGES", { data: ["2"], status: "Success" });
+    store.update("MESSAGES", { data: ["3"], status: "Success" });
+    store.update("MESSAGES", { data: ["4"], status: "Success" });
+
+    const history = store.history();
+    expect(history).toHaveLength(3);
+    expect(history.map((e) => e.index)).toEqual([0, 1, 2]);
+    expect(history.map((e) => e.snapshot.MESSAGES?.data)).toEqual([
+      ["2"],
+      ["3"],
+      ["4"],
+    ]);
+    expect(store.getCurrentIndex()).toBe(2);
+
+    expect(store.undo()).toBe(true);
+    expect(store.get("MESSAGES")().data).toEqual(["3"]);
+    expect(store.undo()).toBe(true);
+    expect(store.get("MESSAGES")().data).toEqual(["2"]);
+    expect(store.undo()).toBe(false);
+  });
+
+  it("structurally shares unchanged slot states across consecutive snapshots", () => {
+    const token = Store.for<IntegrationStoreConfig>().build();
+    const store = createFromToken(token);
+
+    store.update("MESSAGES", { data: ["a", "b"], status: "Success" });
+    store.update("ACTIVE_MESSAGE", { data: "a", status: "Success" });
+
+    const history = store.history();
+    // Slot MESSAGES was untouched by the ACTIVE_MESSAGE update, so snapshots share its object reference
+    expect(history[2]!.snapshot.MESSAGES).toBe(history[1]!.snapshot.MESSAGES);
+    expect(history[2]!.snapshot.ACTIVE_MESSAGE).not.toBe(
+      history[1]!.snapshot.ACTIVE_MESSAGE
+    );
+  });
 });

@@ -1,5 +1,4 @@
 import type { Signal } from "@angular/core";
-import type { StoreHistoryEntry } from "./store-replay";
 import type { StoreMessageRecord } from "./store-channels";
 import type { StoreDeadLetterMeta } from "./store-dead-letter";
 import type {
@@ -7,8 +6,14 @@ import type {
   KeyedResourceData,
   KeyedResourceKey,
 } from "@flurryx/core";
-import type { StoreHistory } from "./store-replay";
+import type {
+  StoreHistory,
+  StoreHistoryEntry,
+  StoreSnapshot,
+} from "./store-replay";
 import type { StoreMessageChannelOptions } from "./store-channels";
+import type { StoreRegistry } from "./store-registry";
+import type { KeyedEntityView, ResourceView } from "./selectors";
 
 /**
  * Constraint type ensuring every key in a store data map holds a {@link ResourceState}.
@@ -104,6 +109,27 @@ export type ConfigToData<TConfig extends object> = {
 };
 
 /**
+ * Automatic hydration configuration for persistent store message channels.
+ */
+export interface StoreHydrationOptions<
+  TData extends StoreDataShape<TData>,
+  TKey extends StoreKey<TData> = StoreKey<TData>
+> {
+  /** Whether automatic hydration on store creation is enabled. @default true */
+  readonly enabled?: boolean;
+  /** Optional schema version number for persisted state migrations. */
+  readonly version?: number;
+  /**
+   * Optional migration function called after replaying persisted messages
+   * so older snapshots can be upgraded to the latest schema before exposure.
+   */
+  readonly migrate?: (
+    snapshot: StoreSnapshot<TData, TKey>,
+    persistedVersion: number
+  ) => StoreSnapshot<TData, TKey>;
+}
+
+/**
  * Optional runtime configuration for a store instance.
  *
  * The default channel is in-memory. Supply `channel` to persist broker messages
@@ -113,7 +139,47 @@ export type ConfigToData<TConfig extends object> = {
 export interface StoreOptions<
   TData extends StoreDataShape<TData>,
   TKey extends StoreKey<TData> = StoreKey<TData>
-> extends StoreMessageChannelOptions<TData, TKey> {}
+> extends StoreMessageChannelOptions<TData, TKey> {
+  /**
+   * Optional maximum number of history snapshots to retain (must be >= 1).
+   * When exceeded, the oldest snapshots are dropped and remaining entries are re-indexed.
+   * Defaults to unbounded history.
+   */
+  readonly maxHistory?: number;
+  /**
+   * Automatically hydrate store state and history from acknowledged messages
+   * already persisted in `channel` when the store is created.
+   */
+  readonly hydrate?: boolean | StoreHydrationOptions<TData>;
+  /**
+   * Optional scoped {@link StoreRegistry} for SSR-safe or per-injector store tracking.
+   * When provided (or when `isolateRegistry` is true), the store is not registered in
+   * the module-level fallback registry.
+   */
+  readonly registry?: StoreRegistry;
+  /**
+   * When `true`, skips registering this store in the global module-level fallback
+   * registry (useful for strict SSR request isolation).
+   */
+  readonly isolateRegistry?: boolean;
+}
+
+/**
+ * Options accepted by `.build(options)` on store builders.
+ */
+export interface StoreBuildOptions<
+  TData extends StoreDataShape<TData>,
+  TKey extends StoreKey<TData> = StoreKey<TData>
+> extends StoreOptions<TData, TKey> {
+  /**
+   * Angular DI scope for the generated `InjectionToken`.
+   * - `'root'` (default): singleton in the root injector.
+   * - `'any'`: fresh instance per lazy-loaded injector.
+   * - `'platform'`: shared across apps on the platform.
+   * - `null`: not auto-provided; supply via `provideStore(MyStore)` in component/route `providers`.
+   */
+  readonly providedIn?: "root" | "platform" | "any" | null;
+}
 
 export interface StoreUpdateOptions {
   readonly deadLetter?: StoreDeadLetterMeta;
@@ -142,6 +208,19 @@ export interface IStore<TData extends StoreDataShape<TData>> {
   startLoading<K extends StoreKey<TData>>(key: K): void;
   /** Marks a slot as no longer loading: sets `isLoading: false`. Triggers `onUpdate`. */
   stopLoading<K extends StoreKey<TData>>(key: K): void;
+  /** Marks a slot as revalidating in the background (SWR) while keeping existing `data` intact. */
+  startRefreshing<K extends StoreKey<TData>>(key: K): void;
+  /** Returns a fine-grained reactive {@link ResourceView} of computed signals for the given slot. */
+  select<K extends StoreKey<TData>>(
+    key: K
+  ): ResourceView<StoreResourceValue<TData, K>>;
+  /** Returns a fine-grained reactive {@link KeyedEntityView} for a single entity inside a keyed slot. */
+  selectKeyed<K extends KeyedStoreKey<TData>>(
+    key: K,
+    resourceKey:
+      | KeyedResourceEntryKey<TData, K>
+      | (() => KeyedResourceEntryKey<TData, K> | undefined)
+  ): KeyedEntityView<KeyedResourceEntryValue<TData, K>>;
   /**
    * Re-executes previously published channel message id(s).
    *
@@ -199,20 +278,25 @@ export interface IStore<TData extends StoreDataShape<TData>> {
   /** Returns the currently restored snapshot index used by `restoreStoreAt`, `undo`, and `redo`. */
   getCurrentIndex: StoreHistory<TData>["getCurrentIndex"];
   /** Merges a single entity into a keyed slot and sets its status to `'Success'`. */
-  updateKeyedOne<K extends StoreKey<TData>>(
+  updateKeyedOne<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey,
-    entity: unknown
+    resourceKey: KeyedResourceEntryKey<TData, K>,
+    entity: KeyedResourceEntryValue<TData, K>
   ): void;
   /** Removes a single entity (and its loading/status/errors) from a keyed slot. */
-  clearKeyedOne<K extends StoreKey<TData>>(
+  clearKeyedOne<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey
+    resourceKey: KeyedResourceEntryKey<TData, K>
   ): void;
   /** Marks a single entity within a keyed slot as loading. */
-  startKeyedLoading<K extends StoreKey<TData>>(
+  startKeyedLoading<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey
+    resourceKey: KeyedResourceEntryKey<TData, K>
+  ): void;
+  /** Marks a single entity within a keyed slot as revalidating in the background (SWR). */
+  startKeyedRefreshing<K extends KeyedStoreKey<TData>>(
+    key: K,
+    resourceKey: KeyedResourceEntryKey<TData, K>
   ): void;
   /**
    * Registers a callback invoked whenever the given slot changes.

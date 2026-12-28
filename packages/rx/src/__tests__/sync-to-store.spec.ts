@@ -125,4 +125,34 @@ describe("syncToStore", () => {
     const state = store.get(TestEnum.DATA)();
     expect(state.errors).toEqual([{ code: "CUSTOM", message: "custom error" }]);
   });
+
+  it("should still complete after first emission when other options are provided", () => {
+    const subject = new Subject<string>();
+    const next = vi.fn();
+    const complete = vi.fn();
+    const callback = vi.fn();
+
+    subject
+      .pipe(
+        syncToStore(store, TestEnum.DATA, {
+          callbackAfterComplete: callback,
+        })
+      )
+      .subscribe({ next, complete });
+
+    subject.next("first");
+    subject.next("second");
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(callback).toHaveBeenCalledTimes(1);
+  });
+
+  it("should enforce payload type matching the store slot at compile time", () => {
+    if (false) {
+      // @ts-expect-error number is not assignable to string slot
+      of(123).pipe(syncToStore(store, TestEnum.DATA)).subscribe();
+    }
+    expect(true).toBe(true);
+  });
 });

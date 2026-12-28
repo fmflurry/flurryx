@@ -16,7 +16,9 @@ enum TestStoreEnum {
 interface TestData {
   [TestStoreEnum.ITEM_ONE]: ResourceState<string>;
   [TestStoreEnum.ITEM_TWO]: ResourceState<number>;
-  [TestStoreEnum.ITEM_THREE]: ResourceState<{ id: string; name: string }>;
+  [TestStoreEnum.ITEM_THREE]: ResourceState<
+    KeyedResourceData<string, { id: string; name: string }>
+  >;
 }
 
 class TestStore extends BaseStore<typeof TestStoreEnum, TestData> {
@@ -465,6 +467,7 @@ describe("BaseStore", () => {
     });
 
     it("startKeyedLoading should fall back to startLoading if no keyed data", () => {
+      // @ts-expect-error Testing runtime fallback on non-keyed slot
       store.startKeyedLoading(TestStoreEnum.ITEM_ONE, "key1");
 
       const state = store.get(TestStoreEnum.ITEM_ONE)();
@@ -474,6 +477,7 @@ describe("BaseStore", () => {
     it("clearKeyedOne should do nothing if data is not keyed", () => {
       store.update(TestStoreEnum.ITEM_ONE, { data: "plain" });
       expect(() =>
+        // @ts-expect-error Testing runtime fallback on non-keyed slot
         store.clearKeyedOne(TestStoreEnum.ITEM_ONE, "key1")
       ).not.toThrow();
     });

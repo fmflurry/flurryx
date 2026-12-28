@@ -9,5 +9,6 @@ export {
   isKeyedResourceData,
   createKeyedResourceData,
   isAnyKeyLoading,
+  isAnyKeyRefreshing,
 } from './keyed-resource';
 export { CACHE_NO_TIMEOUT, DEFAULT_CACHE_TTL_MS } from './constants';

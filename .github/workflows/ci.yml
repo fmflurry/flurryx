@@ -32,6 +32,9 @@ jobs:
       - name: Run tests with coverage
         run: npm run test:coverage
 
+      - name: Run skill evals
+        run: npm run test:evals
+
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v4
         with:

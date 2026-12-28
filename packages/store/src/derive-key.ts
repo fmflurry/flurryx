@@ -22,6 +22,11 @@ export interface DeriveOptions<
     state: TSource[TSourceKey],
   ) => TTargetValue;
   /**
+   * When `true`, immediately derives from the source slot's current state upon wiring.
+   * @default false
+   */
+  syncInitial?: boolean;
+  /**
    * Angular `DestroyRef` (or any object with an `onDestroy` method) for
    * automatic cleanup. When provided, derivation stops when the ref is destroyed.
    */
@@ -33,7 +38,7 @@ export interface DeriveOptions<
  *
  * When the source key changes, the target key is updated with:
  * - `data`: the value returned by `mapData`
- * - `isLoading`, `status`, `errors`: mirrored from the source state
+ * - `isLoading`, `isRefreshing`, `status`, `errors`: mirrored from the source state
  *
  * @param source - The store to derive from
  * @param sourceKey - The key to watch on the source store
@@ -58,7 +63,7 @@ export function deriveKey<
     StoreResourceValue<TTarget, TTargetKey>
   >,
 ): () => void {
-  const cleanup = source.onUpdate(sourceKey, (state) => {
+  const applyDerived = (state: TSource[TSourceKey]) => {
     const nextData = options.mapData(
       state.data as StoreResourceValue<TSource, TSourceKey> | undefined,
       state,
@@ -70,12 +75,21 @@ export function deriveKey<
       status: state.status,
       errors: state.errors,
     };
+    if (state.isRefreshing !== undefined) {
+      nextState.isRefreshing = state.isRefreshing;
+    }
 
     target.update(
       targetKey,
       nextState as Partial<TTarget[TTargetKey]>,
     );
-  });
+  };
+
+  if (options.syncInitial) {
+    applyDerived(source.get(sourceKey)());
+  }
+
+  const cleanup = source.onUpdate(sourceKey, applyDerived);
 
   if (options.destroyRef) {
     options.destroyRef.onDestroy(cleanup);

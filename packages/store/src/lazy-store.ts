@@ -1,12 +1,17 @@
 import { signal, type Signal, WritableSignal } from "@angular/core";
-import { type ResourceState, type KeyedResourceKey } from "@flurryx/core";
+import { type ResourceState } from "@flurryx/core";
 import type {
   IStore,
+  KeyedResourceEntryKey,
+  KeyedResourceEntryValue,
+  KeyedStoreKey,
   StoreDataShape,
   StoreKey,
   StoreOptions,
+  StoreResourceValue,
   StoreUpdateOptions,
 } from "./types";
+import { selectKeyed, selectResource, type KeyedEntityView, type ResourceView } from "./selectors";
 import { cloneValue } from "./store-clone";
 import {
   createStoreHistory,
@@ -23,9 +28,11 @@ import {
   createClearAllMessage,
   createStartLoadingMessage,
   createStopLoadingMessage,
+  createStartRefreshingMessage,
   createUpdateKeyedOneMessage,
   createClearKeyedOneMessage,
   createStartKeyedLoadingMessage,
+  createStartKeyedRefreshingMessage,
 } from "./store-message-consumer";
 
 type UpdateCallback = (
@@ -164,6 +171,8 @@ export class LazyStore<TData extends StoreDataShape<TData>>
       getAllKeys: () => this.signals.keys() as Iterable<StoreKey<TData>>,
       applyMessage: (message) => consumer.applyMessage(message),
       channel: options?.channel,
+      maxHistory: options?.maxHistory,
+      hydrate: options?.hydrate,
     });
 
     this.history = this.historyDriver.historySignal;
@@ -171,7 +180,10 @@ export class LazyStore<TData extends StoreDataShape<TData>>
     this.currentIndex = this.historyDriver.currentIndexSignal;
     this.keys = this.keysSignal.asReadonly();
 
-    trackStore(this);
+    trackStore(this, {
+      registry: options?.registry,
+      isolateRegistry: options?.isolateRegistry,
+    });
   }
 
   private getOrCreate<K extends StoreKey<TData>>(
@@ -189,6 +201,23 @@ export class LazyStore<TData extends StoreDataShape<TData>>
   /** @inheritDoc */
   get<K extends StoreKey<TData>>(key: K): Signal<TData[K]> {
     return this.getOrCreate(key);
+  }
+
+  /** @inheritDoc */
+  select<K extends StoreKey<TData>>(
+    key: K
+  ): ResourceView<StoreResourceValue<TData, K>> {
+    return selectResource(this, key);
+  }
+
+  /** @inheritDoc */
+  selectKeyed<K extends KeyedStoreKey<TData>>(
+    key: K,
+    resourceKey:
+      | KeyedResourceEntryKey<TData, K>
+      | (() => KeyedResourceEntryKey<TData, K> | undefined)
+  ): KeyedEntityView<KeyedResourceEntryValue<TData, K>> {
+    return selectKeyed(this, key, resourceKey);
   }
 
   /** @inheritDoc */
@@ -223,10 +252,15 @@ export class LazyStore<TData extends StoreDataShape<TData>>
   }
 
   /** @inheritDoc */
-  updateKeyedOne<K extends StoreKey<TData>>(
+  startRefreshing<K extends StoreKey<TData>>(key: K): void {
+    this.historyDriver.publish(createStartRefreshingMessage<TData, K>(key));
+  }
+
+  /** @inheritDoc */
+  updateKeyedOne<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey,
-    entity: unknown
+    resourceKey: KeyedResourceEntryKey<TData, K>,
+    entity: KeyedResourceEntryValue<TData, K>
   ): void {
     this.historyDriver.publish(
       createUpdateKeyedOneMessage<TData, K>(
@@ -238,9 +272,9 @@ export class LazyStore<TData extends StoreDataShape<TData>>
   }
 
   /** @inheritDoc */
-  clearKeyedOne<K extends StoreKey<TData>>(
+  clearKeyedOne<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey
+    resourceKey: KeyedResourceEntryKey<TData, K>
   ): void {
     this.historyDriver.publish(
       createClearKeyedOneMessage<TData, K>(key, resourceKey)
@@ -248,12 +282,22 @@ export class LazyStore<TData extends StoreDataShape<TData>>
   }
 
   /** @inheritDoc */
-  startKeyedLoading<K extends StoreKey<TData>>(
+  startKeyedLoading<K extends KeyedStoreKey<TData>>(
     key: K,
-    resourceKey: KeyedResourceKey
+    resourceKey: KeyedResourceEntryKey<TData, K>
   ): void {
     this.historyDriver.publish(
       createStartKeyedLoadingMessage<TData, K>(key, resourceKey)
+    );
+  }
+
+  /** @inheritDoc */
+  startKeyedRefreshing<K extends KeyedStoreKey<TData>>(
+    key: K,
+    resourceKey: KeyedResourceEntryKey<TData, K>
+  ): void {
+    this.historyDriver.publish(
+      createStartKeyedRefreshingMessage<TData, K>(key, resourceKey)
     );
   }
 

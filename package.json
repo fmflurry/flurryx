@@ -5,26 +5,27 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w packages/core && npm run build -w packages/store && npm run build -w packages/rx && npm run build -w packages/flurryx",
+    "build": "npm run build -w packages/core && npm run build -w packages/store && npm run build -w packages/rx && npm run build -w packages/devtools && npm run build -w packages/flurryx",
     "marketing:capture": "node tools/marketing-gifs/run.js",
     "test": "vitest run",
+    "test:evals": "vitest run --config skills/flurryx/evals/vitest.config.ts",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --config packages/core/vitest.config.ts --coverage && vitest run --config packages/store/vitest.config.ts --coverage && vitest run --config packages/rx/vitest.config.ts --coverage && vitest run --config packages/flurryx/vitest.config.ts --coverage",
+    "test:coverage": "vitest run --config packages/core/vitest.config.ts --coverage && vitest run --config packages/store/vitest.config.ts --coverage && vitest run --config packages/rx/vitest.config.ts --coverage && vitest run --config packages/devtools/vitest.config.ts --coverage && vitest run --config packages/flurryx/vitest.config.ts --coverage",
     "test:coverage:workspace": "vitest run --coverage --coverage.reporter=lcov --coverage.reporter=clover --coverage.reporter=text",
     "typecheck": "npm run typecheck --workspaces",
     "changeset": "changeset",
     "release": "npm run build && changeset publish"
   },
   "devDependencies": {
-    "@angular/common": "^19.2.19",
-    "@angular/core": "^19.2.19",
-    "@changesets/cli": "^2.27.0",
-    "@types/node": "^25.5.2",
-    "@vitest/coverage-v8": "^2.1.9",
-    "playwright": "^1.55.0",
+    "@angular/common": "^19.2.25",
+    "@angular/core": "^19.2.25",
+    "@changesets/cli": "^2.31.1",
+    "@types/node": "^25.9.13",
+    "@vitest/coverage-v8": "^3.2.7",
+    "playwright": "^1.66.1",
     "rxjs": "^7.8.2",
-    "tsup": "^8.0.0",
-    "typescript": "~5.5.0",
-    "vitest": "^2.0.0"
+    "tsup": "^8.5.1",
+    "typescript": "~5.8.3",
+    "vitest": "^3.2.7"
   }
 }
